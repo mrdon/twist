@@ -1,0 +1,19 @@
+# Flatpak manifest for twist. It packages the prebuilt static Linux binary;
+# CI copies it next to this file as ./twist before running flatpak-builder.
+#
+# Run with: flatpak run io.github.mrdon.twist host[:port]
+app-id: io.github.mrdon.twist
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: twist
+finish-args:
+  - --share=network
+modules:
+  - name: twist
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 twist /app/bin/twist
+    sources:
+      - type: file
+        path: twist

@@ -1,51 +1,51 @@
-# This is an example .goreleaser.yml file with some sensible defaults.
-# Make sure to check the documentation at https://goreleaser.com
-
-# The lines below are called `modelines`. See `:help modeline`
-# Feel free to remove those if you don't want/need to use them.
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
-# vim: set ts=2 sw=2 tw=0 fo=cnqoj
+#
+# GoReleaser builds the binaries and archives and creates the GitHub release.
+# The .dmg, .msi and .flatpak are built by later jobs in
+# .github/workflows/release.yml from the assets published here.
 
 version: 2
 
 before:
   hooks:
-    # You may remove this if you don't use go modules.
     - go mod tidy
-    # you may remove this if you don't need go generate
-    - go generate ./...
 
 builds:
   - env:
-      - CGO_ENABLED=0  # Pure Go build - no CGO needed with modernc.org/sqlite
-    goos:
-      - linux
-      - windows  
-      - darwin
-    goarch:
-      - amd64
-      - arm64
+      - CGO_ENABLED=0 # pure Go, so cross-compiling just works
+    goos: [linux, windows, darwin]
+    goarch: [amd64, arm64]
     ignore:
       - goos: windows
-        goarch: arm64  # Skip Windows ARM64 for now
+        goarch: arm64
     ldflags:
       - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
     binary: twist
 
+# One macOS binary that runs on both Intel and Apple Silicon.
+universal_binaries:
+  - replace: true
+
 archives:
-  - formats: [tar.gz]
-    # this name template makes the OS and Arch compatible with the results of `uname`.
-    name_template: >-
+  # Compressed archives, e.g. twist_Linux_x86_64.tar.gz
+  - id: archives
+    formats: [tar.gz]
+    name_template: &name >-
       {{ .ProjectName }}_
       {{- title .Os }}_
       {{- if eq .Arch "amd64" }}x86_64
-      {{- else if eq .Arch "386" }}i386
+      {{- else if eq .Arch "all" }}universal
       {{- else }}{{ .Arch }}{{ end }}
-      {{- if .Arm }}v{{ .Arm }}{{ end }}
-    # use zip for windows archives
     format_overrides:
       - goos: windows
         formats: [zip]
+  # Bare single-file binaries, e.g. twist_Linux_x86_64
+  - id: binaries
+    formats: [binary]
+    name_template: *name
+
+checksum:
+  name_template: checksums.txt
 
 changelog:
   sort: asc
@@ -59,53 +59,32 @@ changelog:
       - Merge pull request
       - Merge remote-tracking branch
       - Merge branch
-  groups:
-    - title: Features
-      regexp: "^.*feat[(\\w)]*:+.*$"
-      order: 0
-    - title: 'Bug fixes'
-      regexp: "^.*fix[(\\w)]*:+.*$"
-      order: 1
-    - title: Others
-      order: 999
 
 release:
   draft: false
   prerelease: auto
   mode: replace
-  header: |
-    ## TWIST {{ .Tag }} 🚀
-    
-    Trade Wars 2002 Terminal Interface - Release {{ .Tag }}
   footer: |
-    ## Installation
-    
-    Download the appropriate binary for your platform from the assets above.
-    
-    **Supported Platforms:**
-    - Linux (AMD64, ARM64)
-    - macOS (AMD64, ARM64/Apple Silicon)
-    - Windows (AMD64)
-    
-    ### Quick Install (Linux/macOS)
+    ## Install
+
+    | Platform | Download |
+    |---|---|
+    | Linux | `twist_Linux_x86_64` / `twist_Linux_arm64` (single binary), `.tar.gz`, or `twist.flatpak` |
+    | macOS (Intel + Apple Silicon) | `twist_Darwin_universal.dmg`, or the `twist_Darwin_universal` single binary |
+    | Windows | `twist_Windows_x86_64.msi`, or `twist_Windows_x86_64.exe` |
+
+    **Single binary (Linux/macOS):**
     ```bash
-    # Linux AMD64
-    curl -L -o twist.tar.gz https://github.com/mrdon/twist/releases/download/{{ .Tag }}/twist_Linux_x86_64.tar.gz
-    tar -xzf twist.tar.gz && chmod +x twist && sudo mv twist /usr/local/bin/
-    
-    # Linux ARM64
-    curl -L -o twist.tar.gz https://github.com/mrdon/twist/releases/download/{{ .Tag }}/twist_Linux_arm64.tar.gz
-    tar -xzf twist.tar.gz && chmod +x twist && sudo mv twist /usr/local/bin/
-    
-    # macOS Intel
-    curl -L -o twist.tar.gz https://github.com/mrdon/twist/releases/download/{{ .Tag }}/twist_Darwin_x86_64.tar.gz
-    tar -xzf twist.tar.gz && chmod +x twist && sudo mv twist /usr/local/bin/
-    
-    # macOS Apple Silicon
-    curl -L -o twist.tar.gz https://github.com/mrdon/twist/releases/download/{{ .Tag }}/twist_Darwin_arm64.tar.gz
-    tar -xzf twist.tar.gz && chmod +x twist && sudo mv twist /usr/local/bin/
+    curl -L -o twist https://github.com/mrdon/twist/releases/download/{{ .Tag }}/twist_Linux_x86_64
+    chmod +x twist && sudo mv twist /usr/local/bin/
     ```
-    
-    ---
-    
-    Released by [GoReleaser](https://github.com/goreleaser/goreleaser) 🤖
+
+    **Flatpak:** `flatpak install --user twist.flatpak`, then `flatpak run io.github.mrdon.twist host[:port]`
+
+    **macOS:** open the `.dmg` and copy `twist` to `/usr/local/bin`. The binary is not notarized, so run
+    `xattr -d com.apple.quarantine /usr/local/bin/twist` once if macOS blocks it.
+
+    **Windows:** the `.msi` installs `twist.exe` and adds it to your `PATH`. The installer is unsigned, so
+    SmartScreen may ask you to confirm.
+
+    Then run `twist host[:port]` (port defaults to 23).

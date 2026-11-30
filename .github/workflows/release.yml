@@ -4,30 +4,114 @@ on:
   push:
     tags:
       - "v*"
+  # Rebuild the .dmg/.msi/.flatpak for an existing release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, e.g. v0.2.0"
+        required: true
 
 permissions:
   contents: write
-  packages: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
-  goreleaser:
+  test:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -timeout=60s -short -tags=integration -p=1 ./...
+
+  # Binaries, archives, checksums, and the GitHub release itself.
+  goreleaser:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.24.2'
-
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
-          version: latest
+          version: "~> v2"
           args: release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dmg:
+    needs: goreleaser
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .dmg
+        run: |
+          mkdir dmg
+          gh release download "$TAG" -p twist_Darwin_universal -O dmg/twist
+          chmod +x dmg/twist
+          cp packaging/macos/README.txt dmg/
+          hdiutil create -volname twist -srcfolder dmg -ov -format UDZO twist_Darwin_universal.dmg
+      - run: gh release upload "$TAG" twist_Darwin_universal.dmg --clobber
+
+  msi:
+    needs: goreleaser
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .msi
+        shell: pwsh
+        run: |
+          gh release download "$env:TAG" -p twist_Windows_x86_64.exe -O twist.exe
+          # MSI versions must be numeric: v1.2.3-rc1 -> 1.2.3
+          $version = $env:TAG.TrimStart('v') -replace '-.*$', ''
+          dotnet tool install --global wix --version 5.0.2
+          wix build packaging/windows/twist.wxs -arch x64 `
+            -d Version=$version -d BinPath=twist.exe -o twist_Windows_x86_64.msi
+      - run: gh release upload "$env:TAG" twist_Windows_x86_64.msi --clobber
+        shell: pwsh
+
+  # Built in Flathub's builder container, as in mrdon/fluffychat.
+  flatpak:
+    needs: goreleaser
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .flatpak
+        run: |
+          curl -fsSL -o packaging/flatpak/twist \
+            "https://github.com/$GH_REPO/releases/download/$TAG/twist_Linux_x86_64"
+          chmod +x packaging/flatpak/twist
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --user --disable-rofiles-fuse --install-deps-from=flathub --force-clean \
+            --repo=repo build packaging/flatpak/io.github.mrdon.twist.yml
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo twist.flatpak io.github.mrdon.twist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: twist.flatpak
+
+  flatpak-upload:
+    needs: flatpak
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flatpak
+      - run: gh release upload "$TAG" twist.flatpak --clobber

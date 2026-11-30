@@ -9,6 +9,16 @@ and 80-column wrapping. A plain `telnet` in a modern Linux terminal mangles it. 
 rewrites that output on the fly so it renders the way it was meant to, while keeping
 your terminal's own scrollback, selection, and font.
 
+## Install
+
+Download from the [latest release](https://github.com/mrdon/twist/releases/latest):
+
+- **Linux:** the single `twist_Linux_x86_64` / `twist_Linux_arm64` binary, or
+  `twist.flatpak` (`flatpak install --user twist.flatpak`, then
+  `flatpak run io.github.mrdon.twist host[:port]`)
+- **macOS:** `twist_Darwin_universal.dmg` (Intel and Apple Silicon); see the README inside
+- **Windows:** `twist_Windows_x86_64.msi`, which adds `twist` to your `PATH`
+
 ## Usage
 
 ```bash

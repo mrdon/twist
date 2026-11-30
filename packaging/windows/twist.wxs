@@ -1,0 +1,31 @@
+<!--
+  WiX v5 installer for twist. Installs twist.exe to Program Files\Twist and
+  adds that folder to the system PATH.
+
+  Build: wix build packaging/windows/twist.wxs -arch x64
+           -d Version=1.2.3 -d BinPath=path\to\twist.exe -o twist.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Twist"
+           Manufacturer="mrdon"
+           Version="$(Version)"
+           UpgradeCode="AD789049-0EFE-407B-BE78-45F2B502E510"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Twist is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Twist">
+        <Component Id="TwistExe">
+          <File Source="$(BinPath)" Name="twist.exe" KeyPath="yes" />
+          <Environment Id="AddToPath" Name="PATH" Value="[INSTALLFOLDER]"
+                       Action="set" Part="last" System="yes" Permanent="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="TwistExe" />
+    </Feature>
+  </Package>
+</Wix>

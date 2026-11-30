@@ -1,72 +1,55 @@
 # Release Process
 
-This project uses [GoReleaser](https://goreleaser.com/) with GitHub Actions for automated releases.
-
-## Creating a Release
-
-To create a new release, simply push a git tag:
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a
+`v*` tag is pushed:
 
 ```bash
-# Create and push a new tag
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
-This will automatically:
+The workflow:
 
-1. **Trigger GitHub Actions** - The release workflow will start
-2. **Build cross-platform binaries** - Linux, macOS, Windows (amd64 + arm64)
-3. **Generate changelog** - Based on commits since the last tag
-4. **Create GitHub release** - With binaries and release notes
-5. **Upload assets** - Compressed archives for each platform
+1. **test**: runs the test suite.
+2. **goreleaser**: cross-compiles the binaries, then creates the GitHub release
+   with archives, single-file binaries, and `checksums.txt`
+   (config: `.goreleaser.yaml`).
+3. **dmg / msi / flatpak**: download the binaries from that release, package
+   them, and attach the result to the same release.
 
 ## What Gets Built
 
-- **Linux** (amd64, arm64): `twist_Linux_x86_64.tar.gz`, `twist_Linux_arm64.tar.gz`
-- **macOS** (amd64, arm64): `twist_Darwin_x86_64.tar.gz`, `twist_Darwin_arm64.tar.gz`  
-- **Windows** (amd64): `twist_Windows_x86_64.zip`
+| Platform | Assets |
+|---|---|
+| Linux (amd64, arm64) | `twist_Linux_x86_64`, `twist_Linux_arm64`, matching `.tar.gz`, and `twist.flatpak` (x86_64) |
+| macOS (universal) | `twist_Darwin_universal`, `.tar.gz`, and `twist_Darwin_universal.dmg` |
+| Windows (amd64) | `twist_Windows_x86_64.exe`, `.zip`, and `twist_Windows_x86_64.msi` |
 
-## Version Display
+Packaging sources live in `packaging/`:
 
-The version information is automatically embedded in the binary during build:
+- `packaging/macos/README.txt` is included in the `.dmg` (built with `hdiutil` on a macOS runner).
+- `packaging/windows/twist.wxs` is the WiX v5 installer, which installs to
+  Program Files and adds twist to the system `PATH`.
+- `packaging/flatpak/io.github.mrdon.twist.yml` wraps the static Linux binary
+  on the freedesktop runtime with network access only.
 
-- Displayed in the **status bar** of the TUI application
-- Set via ldflags: `-X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}`
+Nothing is code-signed or notarized. macOS users clear the quarantine flag once,
+and Windows SmartScreen may ask for confirmation.
 
-## Development Builds
+## Rebuilding Packages
 
-For local testing with version info:
+If a packaging job fails, fix it and rerun just the packaging for an existing
+release from the Actions tab: run **Release** with the tag as input. That skips
+the tests and GoReleaser and rebuilds the `.dmg`, `.msi`, and `.flatpak`.
 
-```bash
-# Regular build with dev version
-make build
-
-# Multi-platform builds (development snapshots)  
-make build-all
-
-# Check GoReleaser configuration
-make release-check
-```
-
-## Changelog Format
-
-The release notes are automatically generated from commit messages. For better changelogs, use conventional commits:
-
-- `feat: add new feature` → **Features** section
-- `fix: resolve bug` → **Bug fixes** section  
-- `docs: update readme` → **Others** section
-
-## Manual Release
-
-If you need to create a release manually:
+## Local Builds
 
 ```bash
-# Must have a git tag first
-git tag v0.2.0
-make release
+make build          # bin/twist with dev version info
+make build-all      # snapshot of all platforms into dist/ (needs goreleaser)
+make release-check  # validate .goreleaser.yaml
 ```
 
-## Workflow Files
-
-- `.github/workflows/release.yml` - Automated releases on tag push
-- `.github/workflows/test.yml` - CI testing and validation
+Version info is set via ldflags
+(`-X main.version=... -X main.commit=... -X main.date=...`) and shown by
+`twist --version`.

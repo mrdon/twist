@@ -20,3 +20,7 @@ test_output.json
 # IDE files
 .vscode/
 .idea/
+
+# Packaging build output
+packaging/flatpak/twist
+.flatpak-builder/
