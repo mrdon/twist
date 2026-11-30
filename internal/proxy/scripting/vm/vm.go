@@ -29,6 +29,11 @@ type VirtualMachine struct {
 	commands       map[string]*types.CommandDef
 	triggerManager types.TriggerManagerInterface // Per-script trigger manager (matches TWX architecture)
 
+	// triggersInactive mirrors TWX's TriggersActive (inverted so the zero
+	// value means active): after a trigger or waitfor fires, text triggers
+	// stay off for the rest of the line until ActivateTriggers runs.
+	triggersInactive bool
+
 	// Output handlers
 	outputHandler func(string) error
 	echoHandler   func(string) error
@@ -513,41 +518,54 @@ func (vm *VirtualMachine) GetActiveTriggersCount() int {
 // Text processing - ProcessTriggers method removed, logic moved to ProcessIncomingText for TWX compatibility
 
 func (vm *VirtualMachine) ProcessIncomingText(text string) error {
-	scriptName := "unknown"
-	if vm.script != nil {
-		scriptName = vm.script.GetName()
+	// Mirrors TWX TScript.TextEvent: waitfor first (not gated), then text
+	// triggers if they are active for this line.
+	if vm.state.IsWaiting() && vm.state.WaitText != "" && strings.Contains(text, vm.state.WaitText) {
+		vm.triggersInactive = true
+		vm.state.ClearWait()
+		// Resume execution - the position was already advanced by ExecuteStep
+		return vm.Execute()
 	}
 
-	// 1. Process TextLine triggers first (like TWX TextLineEvent)
-	textLineTriggerFired, err := vm.triggerManager.ProcessTextLine(text)
-	if err != nil {
-		log.Error("VM.ProcessIncomingText: error processing TextLine triggers", "script", scriptName, "error", err)
-		return err
+	if vm.triggersInactive {
+		return nil
 	}
-
-	// Check if we're waiting for specific text (like TWX WaitFor)
-	if vm.state.IsWaiting() && vm.state.WaitText != "" {
-		log.Info("VM.ProcessIncomingText: checking if text contains waitfor trigger", "script", scriptName, "text", text, "waitforTrigger", vm.state.WaitText)
-		// Use substring matching like TWX does with Pos(FWaitText, Text) > 0
-		if strings.Contains(text, vm.state.WaitText) {
-			log.Info("VM.ProcessIncomingText: TRIGGER MATCHED! Continuing script execution", "script", scriptName)
-			vm.state.ClearWait()
-			// Resume execution - the position was already advanced by ExecuteStep
-			return vm.Execute()
-		} else {
-			log.Info("VM.ProcessIncomingText: trigger not found, still waiting", "script", scriptName)
-		}
+	fired, err := vm.triggerManager.ProcessText(text)
+	if fired {
+		vm.triggersInactive = true
 	}
+	return err
+}
 
-	// 3. Only process Text triggers if TextLine trigger didn't fire (matches TWX behavior)
-	if !textLineTriggerFired {
-		log.Debug("VM.ProcessIncomingText: processing Text triggers (no TextLineTrigger fired)", "script", scriptName)
-		return vm.triggerManager.ProcessText(text)
-	} else {
-		log.Debug("VM.ProcessIncomingText: skipping Text triggers (TextLineTrigger fired)", "script", scriptName)
+// ProcessTextLine fires text line triggers for a complete line (TWX
+// TScript.TextLineEvent). Returns whether one fired.
+func (vm *VirtualMachine) ProcessTextLine(line string) (bool, error) {
+	if vm.triggersInactive {
+		return false, nil
 	}
+	fired, err := vm.triggerManager.ProcessTextLine(line)
+	if fired {
+		vm.triggersInactive = true
+	}
+	return fired, err
+}
 
-	return nil
+// ProcessTextOut fires text out triggers for outgoing text. TWX does not gate
+// these on TriggersActive.
+func (vm *VirtualMachine) ProcessTextOut(text string) (bool, error) {
+	return vm.triggerManager.ProcessTextOut(text)
+}
+
+// ProcessEvent fires event triggers for a program event
+func (vm *VirtualMachine) ProcessEvent(eventName string) error {
+	return vm.triggerManager.ProcessEvent(eventName)
+}
+
+// ActivateTriggers re-enables text triggers at the end of a line and fires
+// any due delay triggers (TWX TModInterpreter.ActivateTriggers)
+func (vm *VirtualMachine) ActivateTriggers() error {
+	vm.triggersInactive = false
+	return vm.triggerManager.ProcessDelayTriggers()
 }
 
 // Error handling

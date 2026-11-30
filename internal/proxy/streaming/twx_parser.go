@@ -584,21 +584,18 @@ func (p *TWXParser) processLine(line string) {
 	}
 
 	// Fire TextLineEvent as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.TextLineEvent)
-	textLineTriggerFired, err := p.FireTextLineEvent(line, false)
-	if err != nil {
+	if _, err := p.FireTextLineEvent(line, false); err != nil {
 		log.Error("Error firing TextLineEvent", "error", err, "line", line)
 	}
 
-	// TWX always runs ProcessPrompt here. Parsing must not depend on whether a
-	// script trigger fired, so the handlers always run; only the TextEvent is
-	// suppressed after a TextLineTrigger fired (until triggers are one-shot
-	// like TWX, firing both would double-trigger scripts).
+	// TWX always runs ProcessPrompt here (handlers, then TextEvent). A
+	// TextLineTrigger that fired disables the script's text triggers for the
+	// rest of the line, so firing TextEvent doesn't double-trigger; waitfor is
+	// still checked, as in TWX.
 	if !isCommandPrompt {
 		p.runLineHandlers(line, handledPattern)
 	}
-	if !textLineTriggerFired {
-		p.FireTextEvent(line, false)
-	}
+	p.FireTextEvent(line, false)
 
 	// Reactivate script triggers as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.ActivateTriggers)
 	p.ActivateTriggers()

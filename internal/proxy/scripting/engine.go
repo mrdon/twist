@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,8 +77,8 @@ type Engine struct {
 	// input, load, stop); TWX is single-threaded, and the VM has no locking
 	// of its own. Every public entry point that runs VM code takes it; those
 	// entry points must not call each other while holding it.
-	execMu sync.Mutex
-	nextScriptID   atomic.Int32
+	execMu       sync.Mutex
+	nextScriptID atomic.Int32
 
 	// ANSI stripper for streaming text processing
 	ansiStripper *ansi.StreamingStripper
@@ -577,60 +579,99 @@ func (e *Engine) processText(text string) error {
 	// This ensures waitfor triggers match properly against clean text
 	strippedText := e.ansiStripper.StripChunk(text)
 
-	// Forward stripped text to all running script VMs for waitfor processing (lockless!)
-	scripts := e.getScripts()
-	scriptCount := 0
-	for _, script := range scripts {
-		if script.Running && script.VM != nil {
-			scriptCount++
-			if err := script.VM.ProcessIncomingText(strippedText); err != nil {
-			} else {
-			}
+	for _, script := range e.runningInOrder() {
+		if err := script.VM.ProcessIncomingText(strippedText); err != nil {
+			log.Error("ProcessText: script error", "script", script.Name, "error", err)
 		}
 	}
-
 	return nil
 }
 
-// ProcessTextLine processes incoming text line through triggers
-// Returns (matched, error) - matched=true if any TextLineTrigger fired
-// Note: Triggers are handled at VM level, this just returns false to indicate no engine-level triggers fired
+// ProcessTextLine fires text line triggers in each running script.
+// Returns (matched, error) - matched=true if any TextLineTrigger fired.
 func (e *Engine) ProcessTextLine(line string) (bool, error) {
-	// Engine-level trigger processing removed - triggers are handled per-VM
-	return false, nil
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
+	// Lines from the parser are already ANSI-stripped. Don't run them through
+	// the streaming stripper: it's stateful and shared with processText.
+	matched := false
+	for _, script := range e.runningInOrder() {
+		fired, err := script.VM.ProcessTextLine(line)
+		if err != nil {
+			log.Error("ProcessTextLine: trigger error", "script", script.Name, "error", err)
+		}
+		matched = matched || fired
+	}
+	return matched, nil
 }
 
-// ProcessTextOut processes outgoing text through triggers
+// ProcessTextOut fires text out triggers in each running script
 func (e *Engine) ProcessTextOut(text string) error {
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
-	return e.triggerManager.ProcessTextOut(text)
+	for _, script := range e.runningInOrder() {
+		if _, err := script.VM.ProcessTextOut(text); err != nil {
+			log.Error("ProcessTextOut: trigger error", "script", script.Name, "error", err)
+		}
+	}
+	return nil
 }
 
-// ProcessEvent processes system events through triggers
+// ProcessEvent fires event triggers in each running script
 func (e *Engine) ProcessEvent(eventName string) error {
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
-	return e.triggerManager.ProcessEvent(eventName)
+	for _, script := range e.runningInOrder() {
+		if err := script.VM.ProcessEvent(eventName); err != nil {
+			log.Error("ProcessEvent: trigger error", "script", script.Name, "error", err)
+		}
+	}
+	return nil
 }
 
-// ActivateTriggers activates script triggers (mirrors Pascal TWXInterpreter.ActivateTriggers)
+// ActivateTriggers re-enables text triggers in every script at the end of a
+// line and fires due delay triggers (mirrors Pascal TWXInterpreter.ActivateTriggers)
 func (e *Engine) ActivateTriggers() error {
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
-	// In Pascal TWX, ActivateTriggers processes delay triggers and reactivates disabled triggers
-	// For now, we'll process delay triggers which is the main functionality
-	return e.triggerManager.ProcessDelayTriggers()
+	for _, script := range e.runningInOrder() {
+		if err := script.VM.ActivateTriggers(); err != nil {
+			log.Error("ActivateTriggers: delay trigger error", "script", script.Name, "error", err)
+		}
+	}
+	return nil
+}
+
+// runningInOrder returns running scripts in load order (TWX walks its script
+// list in order; a Go map iterates randomly)
+func (e *Engine) runningInOrder() []*Script {
+	scripts := e.getScripts()
+	result := make([]*Script, 0, len(scripts))
+	for _, script := range scripts {
+		if script.Running && script.VM != nil {
+			result = append(result, script)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return scriptSeq(result[i].ID) < scriptSeq(result[j].ID) })
+	return result
+}
+
+// scriptSeq extracts the numeric sequence from a "script_N" ID
+func scriptSeq(id string) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(id, "script_"))
+	return n
 }
 
 // ProcessAutoText processes auto text events (mirrors Pascal TWXInterpreter.AutoTextEvent)
 func (e *Engine) ProcessAutoText(text string) error {
-	// Auto text events are similar to regular text events but for automated text
-	// For now, delegate to regular text processing
-	return e.ProcessText(text)
+	// TWX AutoTextEvent only checks auto triggers (handled by the script
+	// manager). It must not feed text triggers/waitfor: the same prompt is
+	// delivered right after as a TextEvent, which double-fired scripts.
+	return nil
 }
 
 // ProcessDelayTriggers fires due delay triggers under the execution lock

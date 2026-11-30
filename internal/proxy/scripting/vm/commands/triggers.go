@@ -10,14 +10,14 @@ import (
 // RegisterTriggerCommands registers trigger commands with the VM
 func RegisterTriggerCommands(vm CommandRegistry) {
 	// Enhanced trigger commands for Pascal TWX compatibility
-	vm.RegisterCommand("SETTEXTLINETRIGGER", 3, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextLineTrigger)
-	vm.RegisterCommand("SETTEXTTRIGGER", 3, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextTrigger)
+	vm.RegisterCommand("SETTEXTLINETRIGGER", 2, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextLineTrigger)
+	vm.RegisterCommand("SETTEXTTRIGGER", 2, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextTrigger)
 	vm.RegisterCommand("KILLTRIGGER", 1, 1, []types.ParameterType{types.ParamValue}, cmdKillTrigger)
 	vm.RegisterCommand("KILLALLTRIGGERS", 0, 0, []types.ParameterType{}, cmdKillAllTriggers)
 
 	// Legacy trigger commands (for backwards compatibility)
 	vm.RegisterCommand("SETTRIGGER", 2, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTrigger)
-	vm.RegisterCommand("SETTEXTOUTTRIGGER", 3, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextOutTrigger)
+	vm.RegisterCommand("SETTEXTOUTTRIGGER", 2, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetTextOutTrigger)
 	vm.RegisterCommand("SETDELAYTRIGGER", 3, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetDelayTrigger)
 	vm.RegisterCommand("SETEVENTTRIGGER", 3, 3, []types.ParameterType{types.ParamValue, types.ParamValue, types.ParamValue}, cmdSetEventTrigger)
 }
@@ -26,22 +26,16 @@ func RegisterTriggerCommands(vm CommandRegistry) {
 // Syntax: setTextLineTrigger <id> <label> <pattern>
 // Example: setTextLineTrigger 1 :getWarp "Sector "
 func cmdSetTextLineTrigger(vm types.VMInterface, params []*types.CommandParam) error {
-	if len(params) != 3 {
-		return vm.Error("SETTEXTLINETRIGGER requires exactly 3 parameters: id, label, pattern")
+	if len(params) < 2 || len(params) > 3 {
+		return vm.Error("SETTEXTLINETRIGGER requires 2-3 parameters: id, label, [pattern]")
 	}
 
 	id := GetParamString(vm, params[0])
 	label := GetParamString(vm, params[1])
-	pattern := GetParamString(vm, params[2])
-
-	if id == "" {
-		return vm.Error("SETTEXTLINETRIGGER requires a non-empty trigger ID")
-	}
-	if label == "" {
-		return vm.Error("SETTEXTLINETRIGGER requires a non-empty label")
-	}
-	if pattern == "" {
-		return vm.Error("SETTEXTLINETRIGGER requires a non-empty pattern")
+	// Pattern is optional; empty matches every line (TWX)
+	pattern := ""
+	if len(params) == 3 {
+		pattern = GetParamString(vm, params[2])
 	}
 
 	// Create TextLineTrigger with Pascal-compatible behavior
@@ -52,7 +46,7 @@ func cmdSetTextLineTrigger(vm types.VMInterface, params []*types.CommandParam) e
 			Label:     label,
 			Value:     pattern,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default, matches Pascal behavior
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 	}
 
@@ -64,13 +58,16 @@ func cmdSetTextLineTrigger(vm types.VMInterface, params []*types.CommandParam) e
 // Syntax: setTextTrigger <id> <label> <pattern>
 // Example: setTextTrigger 2 :gotWarps "Command [TL="
 func cmdSetTextTrigger(vm types.VMInterface, params []*types.CommandParam) error {
-	if len(params) != 3 {
-		return vm.Error("SETTEXTTRIGGER requires exactly 3 parameters: id, label, pattern")
+	if len(params) < 2 || len(params) > 3 {
+		return vm.Error("SETTEXTTRIGGER requires 2-3 parameters: id, label, [pattern]")
 	}
 
 	id := GetParamString(vm, params[0])
 	label := GetParamString(vm, params[1])
-	pattern := GetParamString(vm, params[2])
+	pattern := ""
+	if len(params) == 3 {
+		pattern = GetParamString(vm, params[2])
+	}
 
 	// Empty trigger IDs are valid in TWX Pascal implementation
 	// Empty trigger labels are valid in TWX Pascal implementation (will cause runtime errors if executed)
@@ -84,7 +81,7 @@ func cmdSetTextTrigger(vm types.VMInterface, params []*types.CommandParam) error
 			Label:     label,
 			Value:     pattern,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default, matches Pascal behavior
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 	}
 
@@ -145,7 +142,7 @@ func cmdSetTrigger(vm types.VMInterface, params []*types.CommandParam) error {
 			Value:     pattern,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1,
+			LifeCycle: 1, // One-shot, like TWX
 		},
 	}
 
@@ -169,7 +166,7 @@ func cmdSetTextOutTrigger(vm types.VMInterface, params []*types.CommandParam) er
 			Label:     label,
 			Value:     pattern,
 			Active:    true,
-			LifeCycle: -1,
+			LifeCycle: 1, // One-shot, like TWX
 		},
 	}
 
@@ -230,7 +227,7 @@ func cmdSetEventTrigger(vm types.VMInterface, params []*types.CommandParam) erro
 			Value:     eventName,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1,
+			LifeCycle: 1, // One-shot, like TWX
 		},
 		EventName: eventName,
 	}
