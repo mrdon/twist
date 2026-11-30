@@ -110,14 +110,14 @@ func (l *Lexer) getOriginalLine() int {
 	if l.lineMappings == nil {
 		return l.line // No mappings, use processed line number
 	}
-	
+
 	// Find the mapping for this processed line
 	for _, mapping := range l.lineMappings {
 		if mapping.ProcessedLine == l.line {
 			return mapping.OriginalLine
 		}
 	}
-	
+
 	// If no mapping found, use the processed line number
 	return l.line
 }
@@ -173,28 +173,15 @@ func (l *Lexer) readString() string {
 	var result strings.Builder
 	l.nextChar() // skip opening quote
 
+	// TWX strings have no escape sequences: a backslash is literal (scripts
+	// use paths like "include\haggle"). The only escape recognized is \",
+	// which the IF/WHILE preprocessor emits when it wraps a condition in a
+	// quoted string.
 	for !l.eof && l.ch != '"' {
-		if l.ch == '\\' {
+		if l.ch == '\\' && l.peekChar() == '"' {
 			l.nextChar()
-			if !l.eof {
-				switch l.ch {
-				case 'n':
-					result.WriteRune('\n')
-				case 't':
-					result.WriteRune('\t')
-				case 'r':
-					result.WriteRune('\r')
-				case '\\':
-					result.WriteRune('\\')
-				case '"':
-					result.WriteRune('"')
-				default:
-					result.WriteRune(l.ch)
-				}
-			}
-		} else {
-			result.WriteRune(l.ch)
 		}
+		result.WriteRune(l.ch)
 		l.nextChar()
 	}
 

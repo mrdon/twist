@@ -32,8 +32,15 @@ type TerminalView struct {
 
 	// Scrolling
 	scrollable      bool
-	scrollOffsetRow int
+	scrollOffsetRow int // first buffer row shown in the view (user scrollback position)
 	scrollOffsetCol int
+
+	// screenTop is the buffer row that is screen row 1 for the server. Cursor
+	// addressing (ESC[H, ESC[A, ...) is relative to it, never to the user's
+	// scroll position.
+	screenTop int
+	// follow keeps the view on the live screen; cleared when the user scrolls back
+	follow bool
 
 	// ANSI sequence buffering
 	buffer    [8192]byte
@@ -59,6 +66,7 @@ func NewTerminalView() *TerminalView {
 		width:         80,
 		height:        24,
 		scrollable:    true,
+		follow:        true,
 		ansiConverter: ansi.NewColorConverter(),
 	}
 
@@ -143,40 +151,11 @@ func (tv *TerminalView) Write(p []byte) (n int, err error) {
 	// Process the data through ANSI sequence handling instead of just appending
 	tv.processDataWithANSI(p)
 
-	// Auto-scroll to bottom when new content is added (but only if not positioned elsewhere)
-	// This should happen during content addition, not during drawing
-	_, _, _, height := tv.GetInnerRect()
-	if len(tv.lines) > height {
-		// Original logic: cursor near bottom
-		// Additional fix: also autoscroll if we're already viewing near the bottom,
-		// regardless of cursor position (fixes issue with ANSI cursor positioning)
-		cursorNearBottom := tv.scrollOffsetRow >= len(tv.lines)-height-3
-		isViewingNearBottom := tv.cursorY >= len(tv.lines)-height
-		maxScrollOffset := len(tv.lines) - height
+	tv.trimScrollback()
 
-		// New fix: After clear screen, if we're at scroll position 0 and there's content
-		// beyond the visible area, auto-scroll to show the latest content
-		isAfterClearScreen := tv.scrollOffsetRow == 0 && len(tv.lines) > height
-
-		// Additional fix: If cursor is writing outside the current view area, follow it
-		cursorOutsideView := tv.cursorY < tv.scrollOffsetRow || tv.cursorY >= tv.scrollOffsetRow+height
-
-		if cursorOutsideView {
-			// If cursor is outside current view, follow it immediately
-			// Center the cursor in the view for optimal visibility
-			tv.scrollOffsetRow = tv.cursorY - height/2
-			if tv.scrollOffsetRow < 0 {
-				tv.scrollOffsetRow = 0
-			}
-			if tv.scrollOffsetRow > maxScrollOffset {
-				tv.scrollOffsetRow = maxScrollOffset
-			}
-		} else if cursorNearBottom || isViewingNearBottom || isAfterClearScreen {
-			tv.scrollOffsetRow = maxScrollOffset
-			if tv.scrollOffsetRow < 0 {
-				tv.scrollOffsetRow = 0
-			}
-		}
+	// Keep the view on the live screen unless the user has scrolled back
+	if tv.follow {
+		tv.scrollOffsetRow = tv.screenTop
 	}
 
 	if tv.changedFunc != nil {
@@ -185,6 +164,40 @@ func (tv *TerminalView) Write(p []byte) (n int, err error) {
 	}
 
 	return len(p), nil
+}
+
+// maxScrollbackLines bounds memory use for long sessions
+const maxScrollbackLines = 5000
+
+// screenHeight returns the visible height, falling back to the nominal size
+// before the first layout.
+func (tv *TerminalView) screenHeight() int {
+	_, _, _, h := tv.GetInnerRect()
+	if h <= 0 {
+		h = tv.height
+	}
+	return h
+}
+
+// trackCursor scrolls the live screen down when the cursor moves past its
+// bottom row, like a real terminal scrolling.
+func (tv *TerminalView) trackCursor() {
+	if h := tv.screenHeight(); tv.cursorY >= tv.screenTop+h {
+		tv.screenTop = tv.cursorY - h + 1
+	}
+}
+
+// trimScrollback drops the oldest lines beyond maxScrollbackLines
+func (tv *TerminalView) trimScrollback() {
+	excess := len(tv.lines) - maxScrollbackLines
+	if excess <= 0 {
+		return
+	}
+	tv.lines = append([][]rune(nil), tv.lines[excess:]...)
+	tv.colors = append([][]tcell.Style(nil), tv.colors[excess:]...)
+	tv.cursorY = max(tv.cursorY-excess, 0)
+	tv.screenTop = max(tv.screenTop-excess, 0)
+	tv.scrollOffsetRow = max(tv.scrollOffsetRow-excess, 0)
 }
 
 // processDataWithANSI processes input data with ANSI sequence handling
@@ -244,7 +257,8 @@ func (tv *TerminalView) tryConsumeSequence(data []byte) int {
 			i := 2
 			for i < len(data) {
 				c := data[i]
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				// CSI final byte is any of 0x40-0x7E (letters, '@', '`', '~', ...)
+				if c >= 0x40 && c <= 0x7E {
 					// Found terminator
 					i++
 					sequence := data[0:i]
@@ -254,11 +268,16 @@ func (tv *TerminalView) tryConsumeSequence(data []byte) int {
 				i++
 			}
 			return 0 // Incomplete sequence
+		} else if data[1] == '(' || data[1] == ')' {
+			// Character set selection (ESC ( B): ignore
+			if len(data) < 3 {
+				return 0
+			}
+			return 3
 		} else {
-			// Not an ANSI sequence, treat as regular char
-			char, size := utf8.DecodeRune(data)
-			tv.processChar(char)
-			return size
+			// Other two-byte escapes (ESC 7, ESC 8, ESC M, ESC c, ...) are not
+			// supported; swallow them rather than printing the byte as text
+			return 2
 		}
 	} else {
 		// Regular character
@@ -357,6 +376,7 @@ func (tv *TerminalView) putChar(char rune) {
 // newline moves to next line
 func (tv *TerminalView) newline() {
 	tv.cursorY++
+	tv.trackCursor()
 }
 
 // SetChangedFunc sets the callback for when content changes
@@ -470,28 +490,10 @@ func (tv *TerminalView) handleCursorPosition(params string) {
 		}
 	}
 
-	// Cursor position should be relative to the current visible area, not absolute buffer position
-	tv.cursorY = tv.scrollOffsetRow + (row - 1)
-	tv.cursorX = col - 1
-
-	// Bounds checking
-	if tv.cursorY < 0 {
-		tv.cursorY = 0
-	}
-	if tv.cursorX < 0 {
-		tv.cursorX = 0
-	}
-
-	// If cursor moved significantly backward after a clear screen operation,
-	// adjust scroll position to show the cursor area
-	_, _, _, height := tv.GetInnerRect()
-	if tv.cursorY < tv.scrollOffsetRow && len(tv.lines) > height {
-		// Cursor moved to an area that's not visible, adjust scroll to show it
-		tv.scrollOffsetRow = tv.cursorY
-		if tv.scrollOffsetRow < 0 {
-			tv.scrollOffsetRow = 0
-		}
-	}
+	// Cursor addressing is relative to the live screen, not the user's
+	// scrollback position
+	tv.cursorY = tv.screenTop + min(row, tv.screenHeight()) - 1
+	tv.cursorX = min(col, tv.width) - 1
 }
 
 func (tv *TerminalView) handleCursorUp(params string) {
@@ -502,8 +504,8 @@ func (tv *TerminalView) handleCursorUp(params string) {
 		}
 	}
 	tv.cursorY -= n
-	if tv.cursorY < 0 {
-		tv.cursorY = 0
+	if tv.cursorY < tv.screenTop {
+		tv.cursorY = tv.screenTop
 	}
 }
 
@@ -515,6 +517,10 @@ func (tv *TerminalView) handleCursorDown(params string) {
 		}
 	}
 	tv.cursorY += n
+	// Cursor down stops at the bottom row; it doesn't scroll
+	if bottom := tv.screenTop + tv.screenHeight() - 1; tv.cursorY > bottom {
+		tv.cursorY = bottom
+	}
 }
 
 func (tv *TerminalView) handleCursorRight(params string) {
@@ -525,6 +531,9 @@ func (tv *TerminalView) handleCursorRight(params string) {
 		}
 	}
 	tv.cursorX += n
+	if tv.cursorX > tv.width-1 {
+		tv.cursorX = tv.width - 1
+	}
 }
 
 func (tv *TerminalView) handleCursorLeft(params string) {
@@ -615,8 +624,8 @@ func (tv *TerminalView) clearToCursor() {
 	colors := theme.Current().TerminalColors()
 	clearStyle := tcell.StyleDefault.Foreground(colors.Foreground).Background(colors.Background)
 
-	// Clear all lines above
-	for y := 0; y < tv.cursorY && y < len(tv.lines); y++ {
+	// Clear screen lines above the cursor (not scrollback)
+	for y := tv.screenTop; y < tv.cursorY && y < len(tv.lines); y++ {
 		for x := 0; x < len(tv.lines[y]); x++ {
 			tv.lines[y][x] = ' '
 			tv.colors[y][x] = clearStyle
@@ -633,32 +642,30 @@ func (tv *TerminalView) clearToCursor() {
 }
 
 func (tv *TerminalView) clearScreen() {
-	_, _, _, height := tv.GetInnerRect()
+	height := tv.screenHeight()
 
-	// Clear screen means: make old content scroll off-screen
-	// Add enough empty lines to push all existing content above the visible area
+	// Clear screen keeps old content as scrollback: start a fresh screen of
+	// blank lines below it.
 	if len(tv.lines) > 0 {
-		// Add height empty lines so existing content scrolls off-screen
+		tv.screenTop = len(tv.lines)
+		colors := theme.Current().TerminalColors()
+		defaultStyle := tcell.StyleDefault.Foreground(colors.Foreground).Background(colors.Background)
 		for i := 0; i < height; i++ {
 			tv.lines = append(tv.lines, make([]rune, tv.width))
 			newColorLine := make([]tcell.Style, tv.width)
-			// Initialize with terminal default colors
-			colors := theme.Current().TerminalColors()
-			defaultStyle := tcell.StyleDefault.Foreground(colors.Foreground).Background(colors.Background)
 			for j := range newColorLine {
 				newColorLine[j] = defaultStyle
 			}
 			tv.colors = append(tv.colors, newColorLine)
 		}
-
-		// Set scroll position so the new empty lines are at the top of the view
-		tv.scrollOffsetRow = len(tv.lines) - height
 	} else {
-		tv.scrollOffsetRow = 0
+		tv.screenTop = 0
 	}
 	tv.scrollOffsetCol = 0
 
-	// Cursor position will be set by subsequent cursor home command relative to current scroll position
+	// ANSI.SYS homes the cursor on ESC[2J
+	tv.cursorX = 0
+	tv.cursorY = tv.screenTop
 }
 
 func (tv *TerminalView) clearLineFromCursor() {
@@ -762,6 +769,8 @@ func (tv *TerminalView) Clear() *TerminalView {
 	tv.cursorY = 0
 	tv.scrollOffsetRow = 0
 	tv.scrollOffsetCol = 0
+	tv.screenTop = 0
+	tv.follow = true
 
 	return tv
 }
@@ -769,53 +778,40 @@ func (tv *TerminalView) Clear() *TerminalView {
 // InputHandler handles key events for terminal scrolling
 func (tv *TerminalView) InputHandler() func(event *tcell.EventKey, setFocus func(p tview.Primitive)) {
 	return tv.WrapInputHandler(func(event *tcell.EventKey, setFocus func(p tview.Primitive)) {
-		tv.mutex.Lock()
-		defer tv.mutex.Unlock()
-
-		_, _, _, height := tv.GetInnerRect()
-		totalLines := len(tv.lines)
-
 		switch event.Key() {
-		case tcell.KeyPgUp:
-			// Page up - scroll up by two-thirds of page height
-			scrollAmount := height * 2 / 3
-			if scrollAmount < 1 {
-				scrollAmount = 1
-			}
-			newRow := tv.scrollOffsetRow - scrollAmount
-			if newRow < 0 {
-				newRow = 0
-			}
-			tv.scrollOffsetRow = newRow
+		case tcell.KeyPgUp, tcell.KeyPgDn:
+			tv.scrollPage(event.Key() == tcell.KeyPgUp)
+			return
+		}
 
-		case tcell.KeyPgDn:
-			// Page down - scroll down by two-thirds of page height
-			scrollAmount := height * 2 / 3
-			if scrollAmount < 1 {
-				scrollAmount = 1
-			}
-			newRow := tv.scrollOffsetRow + scrollAmount
-			if newRow+height > totalLines {
-				newRow = totalLines - height
-				if newRow < 0 {
-					newRow = 0
-				}
-			}
-			tv.scrollOffsetRow = newRow
-
-		default:
-			// Give parent key handler a chance to handle the key first
-			if tv.keyHandler != nil {
-				if result := tv.keyHandler(event); result == nil {
-					// Parent handler consumed the key
-					return
-				}
-			}
-
-			// Pass other keys to parent handler
-			if tv.Box.InputHandler() != nil {
-				tv.Box.InputHandler()(event, setFocus)
+		// Not holding tv.mutex here: the key handler may write to this view
+		if tv.keyHandler != nil {
+			if result := tv.keyHandler(event); result == nil {
+				return
 			}
 		}
+		if tv.Box.InputHandler() != nil {
+			tv.Box.InputHandler()(event, setFocus)
+		}
 	})
+}
+
+// scrollPage scrolls the view by two-thirds of a page through scrollback
+func (tv *TerminalView) scrollPage(up bool) {
+	tv.mutex.Lock()
+	defer tv.mutex.Unlock()
+
+	scrollAmount := max(tv.screenHeight()*2/3, 1)
+	if up {
+		tv.scrollOffsetRow = max(tv.scrollOffsetRow-scrollAmount, 0)
+		tv.follow = tv.scrollOffsetRow >= tv.screenTop
+		return
+	}
+
+	tv.scrollOffsetRow += scrollAmount
+	if tv.scrollOffsetRow >= tv.screenTop {
+		// Back at the live screen: resume following output
+		tv.scrollOffsetRow = tv.screenTop
+		tv.follow = true
+	}
 }

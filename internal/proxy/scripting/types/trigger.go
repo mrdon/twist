@@ -102,10 +102,8 @@ func (t *TextTrigger) Matches(input string) bool {
 	if !t.Active {
 		return false
 	}
-	// TextTrigger matches if the pattern is contained anywhere in the input
-	// This matches Pascal TWX behavior for text triggers
-	return input != "" && t.Value != "" &&
-		(input == t.Value || strings.Contains(input, t.Value))
+	// TWX: Pos(Value, Text) > 0, and an empty value matches everything
+	return t.Value == "" || strings.Contains(input, t.Value)
 }
 
 // Execute executes the trigger action
@@ -148,10 +146,9 @@ func (t *TextLineTrigger) Matches(input string) bool {
 	if !t.Active {
 		return false
 	}
-	// TextLineTrigger matches if the line starts with the pattern
-	// This matches Pascal TWX behavior for text line triggers
-	return input != "" && t.Value != "" &&
-		(input == t.Value || strings.HasPrefix(input, t.Value))
+	// TWX: Pos(Value, Text) > 0 (anywhere in the line), and an empty value
+	// matches every line
+	return t.Value == "" || strings.Contains(input, t.Value)
 }
 
 // Execute executes the trigger action
@@ -192,6 +189,12 @@ func (t *TextLineTrigger) Execute(vm VMInterface) error {
 	return nil
 }
 
+// DecrementLifeCycle consumes one firing and returns the remaining lifecycle
+func (t *BaseTrigger) DecrementLifeCycle() int {
+	t.LifeCycle--
+	return t.LifeCycle
+}
+
 // TextOutTrigger handles outgoing text matching
 type TextOutTrigger struct {
 	BaseTrigger
@@ -202,8 +205,8 @@ func (t *TextOutTrigger) Matches(input string) bool {
 	if !t.Active {
 		return false
 	}
-	return input == t.Value || (t.Value != "" && len(input) >= len(t.Value) &&
-		input[len(input)-len(t.Value):] == t.Value)
+	// TWX: substring match; an empty value matches everything
+	return t.Value == "" || strings.Contains(input, t.Value)
 }
 
 // Execute executes the trigger action
@@ -305,8 +308,8 @@ func (t *AutoTrigger) Matches(input string) bool {
 	if !t.Active {
 		return false
 	}
-	return input == t.Value || (t.Value != "" && len(input) >= len(t.Value) &&
-		input[len(input)-len(t.Value):] == t.Value)
+	// TWX: substring match; an empty value matches everything
+	return t.Value == "" || strings.Contains(input, t.Value)
 }
 
 // Execute executes the trigger action
@@ -332,8 +335,8 @@ func (t *AutoTextTrigger) Matches(input string) bool {
 	if !t.Active {
 		return false
 	}
-	return input == t.Value || (t.Value != "" && len(input) >= len(t.Value) &&
-		input[len(input)-len(t.Value):] == t.Value)
+	// TWX: substring match; an empty value matches everything
+	return t.Value == "" || strings.Contains(input, t.Value)
 }
 
 // Execute executes the trigger action
@@ -356,9 +359,10 @@ type TriggerManagerInterface interface {
 	GetTrigger(id string) TriggerInterface
 
 	// Trigger processing
-	ProcessText(text string) error
+	ProcessText(text string) (bool, error)
 	ProcessTextLine(line string) (bool, error)
-	ProcessTextOut(text string) error
+	ProcessTextOut(text string) (bool, error)
+	ProcessEvent(eventName string) error
 	ProcessDelayTriggers() error
 
 	// Trigger queries

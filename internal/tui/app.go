@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 	coreapi "twist/internal/api"
 	twistComponents "twist/internal/components"
@@ -115,9 +116,16 @@ func NewApplication() *TwistApp {
 	twistApp.tuiAPI = api.NewTuiAPI(twistApp)
 
 	// Set up terminal update callback for TerminalComponent
+	// Coalesce redraw requests and never queue from the caller's goroutine:
+	// Write is also called from inside QueueUpdateDraw callbacks, and nesting
+	// QueueUpdateDraw there can deadlock.
+	var redrawPending atomic.Bool
 	terminalComp.SetChangedFunc(func() {
-		app.QueueUpdateDraw(func() {
-			// Terminal update
+		if !redrawPending.CompareAndSwap(false, true) {
+			return
+		}
+		go app.QueueUpdateDraw(func() {
+			redrawPending.Store(false)
 		})
 	})
 
@@ -214,7 +222,7 @@ func (ta *TwistApp) setupUILayout() {
 		// Left panel: 20 chars, Terminal: fixed 80 chars, Right panel: remaining space
 		ta.mainGrid = tview.NewGrid().
 			SetRows(1, 0, 1).
-			SetColumns(30, 80, 0).
+			SetColumns(30, terminalColumnWidth, 0).
 			SetBorders(false)
 
 		ta.mainGrid.SetBackgroundColor(defaultColors.Background)
@@ -265,6 +273,10 @@ func (ta *TwistApp) hidePanels() {
 	ta.animatePanels(false)
 }
 
+// terminalColumnWidth is the grid width for the terminal: 80 columns of
+// content plus the terminal view's 1-column padding on each side.
+const terminalColumnWidth = 82
+
 // animatePanels performs smooth panel show/hide animation
 func (ta *TwistApp) animatePanels(show bool) {
 	ta.animating = true
@@ -294,7 +306,7 @@ func (ta *TwistApp) animatePanels(show bool) {
 
 			// Calculate panel widths based on progress
 			leftPanelWidth := int(30.0 * progress)
-			terminalWidth := 80
+			terminalWidth := terminalColumnWidth
 			// Right panel uses remaining space (0 means use remaining space in tview grid)
 
 			// Ensure minimum widths
@@ -336,10 +348,13 @@ func (ta *TwistApp) animatePanels(show bool) {
 					ta.mainGrid.AddItem(ta.statusComponent.GetWrapper(), 2, 0, 1, 1, 0, 0, false)
 				}
 
-				// Update the page
-				ta.pages.RemovePage("main")
+				// Update the page. AddPage replaces the old grid but puts it on
+				// top, so push it back under any open dialog.
 				ta.pages.AddPage("main", ta.mainGrid, true, true)
-				ta.app.SetFocus(ta.terminalComponent.GetView())
+				ta.pages.SendToBack("main")
+				if !ta.modalVisible {
+					ta.app.SetFocus(ta.terminalComponent.GetView())
+				}
 			})
 
 			// Wait for next frame (except on last frame)
@@ -348,23 +363,18 @@ func (ta *TwistApp) animatePanels(show bool) {
 			}
 		}
 
-		// Animation complete - update final state
-		ta.panelsVisible = show
-		ta.animating = false
+		// Animation complete - update final state on the UI thread, where
+		// panelsVisible/animating are read
+		ta.app.QueueUpdateDraw(func() {
+			ta.panelsVisible = show
+			ta.animating = false
 
-		// Load real data when panels become visible
-		if show && ta.panelComponent != nil && ta.proxyClient.IsConnected() {
-			// Since GetPlayerInfo() returns CurrentSector: 0, we'll rely on sector change events
-			// Try to get the last known sector from sector change events, or use a default
-			// This is a workaround until GetPlayerInfo() is fixed
-			ta.app.QueueUpdateDraw(func() {
-				// Restore map component after animation completes
+			// Load real data when panels become visible
+			if show && ta.panelComponent != nil && ta.proxyClient.IsConnected() {
 				ta.panelComponent.RestoreMapComponent()
 				ta.panelComponent.LoadRealData()
-			})
-		} else {
-			log.Info("Panel visibility", "show", show, "panel_component_exists", ta.panelComponent != nil, "connected", ta.proxyClient.IsConnected())
-		}
+			}
+		})
 	}()
 }
 
@@ -452,29 +462,41 @@ func (ta *TwistApp) connect(address string) {
 		ta.closeModal()
 	}
 
-	// Use API layer exclusively - connection should be non-blocking
-	// Proxy will call HandleConnecting, then HandleConnectionEstablished/HandleConnectionError
-	if err := ta.proxyClient.ConnectWithScript(address, ta.tuiAPI, ta.initialScript); err != nil {
-		// Handle immediate validation errors
-		ta.connected = false
-		ta.serverAddress = ""
-		ta.menuComponent.SetDisconnectedMenu()
-		ta.statusComponent.SetConnectionStatus(false, "Connection failed: "+err.Error())
-		return
-	}
-	// Connection state will be updated via proxy callbacks
+	ta.statusComponent.SetConnectionStatus(false, "Connecting to "+address+"...")
+
+	// Dial off the UI thread so a slow or unreachable host doesn't freeze the
+	// app. Results arrive via HandleConnectionStatusChanged/HandleConnectionError.
+	script := ta.initialScript
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("PANIC in connect", "function", "connect", "error", r)
+			}
+		}()
+		if err := ta.proxyClient.ConnectWithScript(address, ta.tuiAPI, script); err != nil {
+			ta.tuiAPI.OnConnectionError(err)
+		}
+	}()
 }
 
 // disconnect closes the connection to the game server
 func (ta *TwistApp) disconnect() {
-	// Use API layer exclusively
-	ta.proxyClient.Disconnect()
-	// Disconnection state will be updated via OnDisconnected callback
+	// Proxy.Disconnect can block on script/db shutdown; keep it off the UI thread.
+	// Disconnection state will be updated via OnConnectionStatusChanged.
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Error("PANIC in disconnect", "function", "disconnect", "error", r)
+			}
+		}()
+		ta.proxyClient.Disconnect()
+	}()
 }
 
 // exit shuts down the application
 func (ta *TwistApp) exit() {
-	ta.disconnect()
+	// Disconnect synchronously so the database is closed before the process exits
+	ta.proxyClient.Disconnect()
 	if ta.sixelLayer != nil {
 		ta.sixelLayer.Close()
 	}
@@ -554,6 +576,11 @@ func (ta *TwistApp) HandleConnectionStatusChanged(status coreapi.ConnectionStatu
 				}
 
 			case coreapi.ConnectionStatusDisconnected:
+				// A disconnect from a replaced connection can arrive after the
+				// new one is up; ignore it.
+				if ta.proxyClient.IsConnected() {
+					return
+				}
 				ta.connected = false
 				ta.serverAddress = ""
 				ta.menuComponent.SetDisconnectedMenu()
@@ -597,7 +624,8 @@ func (ta *TwistApp) HandleConnectionError(err error) {
 				ta.closeModal()
 			}
 
-			// TODO: Show error modal: ta.showErrorModal(err)
+			msg := fmt.Sprintf("\r\n\x1b[31;1m*** CONNECTION ERROR: %s ***\x1b[0m\r\n", err.Error())
+			ta.terminalComponent.Write([]byte(msg))
 		})
 	}()
 }
@@ -618,19 +646,19 @@ func (ta *TwistApp) HandleTerminalData(data []byte) {
 
 // Script event handlers
 func (ta *TwistApp) HandleScriptStatusChanged(status coreapi.ScriptStatusInfo) {
-	// Update status component to reflect new script status
-	// This is already called from within a QueueUpdateDraw context, so don't nest another one
-	if ta.statusComponent != nil {
-		ta.statusComponent.UpdateStatus()
-	}
+	// Called from a TuiAPI goroutine; all widget changes must go to the UI thread
+	ta.app.QueueUpdateDraw(func() {
+		if ta.statusComponent != nil {
+			ta.statusComponent.UpdateStatus()
+		}
 
-	// If all scripts are stopped and a modal is currently showing "Stopping...",
-	// update it to show success
-	if status.ActiveCount == 0 && ta.modalVisible {
-		// Close the "stopping" modal and show success
-		ta.closeModal()
-		ta.showMessage("All scripts have been stopped.", "Stop All Scripts")
-	}
+		// If all scripts are stopped and a modal is currently showing "Stopping...",
+		// update it to show success
+		if status.ActiveCount == 0 && ta.modalVisible {
+			ta.closeModal()
+			ta.showMessage("All scripts have been stopped.", "Stop All Scripts")
+		}
+	})
 }
 
 func (ta *TwistApp) HandleScriptError(scriptName string, err error) {

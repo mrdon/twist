@@ -100,7 +100,9 @@ func TestEchoStarConversionMixedWithActualNewlines_RealIntegration(t *testing.T)
 		return
 	}
 
-	expected := "Real newline:\nStar newline:\r\nMixed"
+	// TWX strings have no backslash escapes: "\n" stays a literal
+	// backslash-n, while "*" becomes a CR
+	expected := "Real newline:\\nStar newline:\r\nMixed"
 
 	if len(result.Output) != 1 {
 		t.Errorf("Expected 1 output, got %d. Outputs: %v", len(result.Output), result.Output)

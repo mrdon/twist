@@ -490,8 +490,10 @@ func (p *TWXParser) ProcessInBound(data string) {
 
 		p.FireAutoTextEvent(p.currentLine, false)
 
-		// Process partial line for prompts (key TWX feature!)
-		p.processPrompt(p.currentLine)
+		// Partial line: only the prompt checks TWX's ProcessPrompt does. Running
+		// every handler here parsed half-received lines (e.g. "Sector  : 12"
+		// of "Sector  : 1234") and saved bogus data.
+		p.processPartialPrompt(p.currentLine)
 	}
 }
 
@@ -500,7 +502,6 @@ func (p *TWXParser) Finalize() {
 	// If there's remaining data in currentLine, process it as a final line
 	if p.currentLine != "" {
 		p.processLine(p.currentLine)
-		p.processPrompt(p.currentLine)
 	}
 
 	// Complete any pending info display
@@ -553,18 +554,56 @@ func (p *TWXParser) processLine(line string) {
 	// Pascal TWX pattern matching - check independent patterns that can coexist
 	// Based on Process.pas lines 317 and 1338
 
-	// Check command prompt first (Pascal: Copy(Line, 1, 12) = 'Command [TL=')
-	if strings.HasPrefix(line, "Command [TL=") {
+	// Command prompt (Pascal: Copy(Line, 1, 12) = 'Command [TL='). Handled
+	// exactly once here; the display parsing and handler passes below skip it.
+	isCommandPrompt := strings.HasPrefix(line, "Command [TL=")
+	if isCommandPrompt {
 		p.handleCommandPrompt(line)
 	}
 
-	// Check density scanner independently (Pascal: Copy(Line, 27, 16) = 'Relative Density')
-	if strings.Contains(line, "Relative Density") {
+	// Density scanner header (Pascal: Copy(Line, 27, 16) = 'Relative Density').
+	// TWX only switches display mode here; script events still fire below.
+	isDensityHeader := strings.Contains(line, "Relative Density")
+	if isDensityHeader {
 		p.currentDisplay = DisplayDensity
-		// Pascal TWX returns early after setting mode, so we do the same
-		return
 	}
+
 	// Handle continuation based on current display state
+	handledPattern := ""
+	if !isCommandPrompt && !isDensityHeader {
+		handledPattern = p.processDisplayLine(line)
+	}
+	// Check for info display end and quick stats end before other processing
+	p.checkInfoDisplayEnd(line)
+	p.checkQuickStatsEnd(line)
+
+	// Update CURRENTLINE system constant before firing script events (matches TWX Pascal ProcessInBound sequence)
+	// Skip empty lines to prevent overwriting meaningful content
+	if strings.TrimSpace(line) != "" {
+		p.UpdateCurrentLine(line)
+	}
+
+	// Fire TextLineEvent as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.TextLineEvent)
+	if _, err := p.FireTextLineEvent(line, false); err != nil {
+		log.Error("Error firing TextLineEvent", "error", err, "line", line)
+	}
+
+	// TWX always runs ProcessPrompt here (handlers, then TextEvent). A
+	// TextLineTrigger that fired disables the script's text triggers for the
+	// rest of the line, so firing TextEvent doesn't double-trigger; waitfor is
+	// still checked, as in TWX.
+	if !isCommandPrompt {
+		p.runLineHandlers(line, handledPattern)
+	}
+	p.FireTextEvent(line, false)
+
+	// Reactivate script triggers as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.ActivateTriggers)
+	p.ActivateTriggers()
+}
+
+// processDisplayLine parses a line according to the current display mode.
+// Returns the handler pattern checkPatterns ran, if any.
+func (p *TWXParser) processDisplayLine(line string) string {
 	switch p.currentDisplay {
 	case DisplaySector:
 		p.processSectorLine(line)
@@ -581,54 +620,71 @@ func (p *TWXParser) processLine(line string) {
 		p.processFigScanLine(line)
 	default:
 		// Check for pattern matches to change state
-		p.checkPatterns(line)
+		return p.checkPatterns(line)
 	}
-	// Check for info display end and quick stats end before other processing
-	p.checkInfoDisplayEnd(line)
-	p.checkQuickStatsEnd(line)
-
-	// Update CURRENTLINE system constant before firing script events (matches TWX Pascal ProcessInBound sequence)
-	// Skip empty lines to prevent overwriting meaningful content
-	if strings.TrimSpace(line) != "" {
-		p.UpdateCurrentLine(line)
-	}
-
-	// Fire TextLineEvent as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.TextLineEvent)
-	textLineTriggerFired, err := p.FireTextLineEvent(line, false)
-	if err != nil {
-		log.Error("Error firing TextLineEvent", "error", err, "line", line)
-	}
-
-	// If a TextLineTrigger fired, skip Text event processing (waitfor) - matches TWX behavior
-	if !textLineTriggerFired {
-		// Always check for prompts (this fires TextEvent)
-		p.processPrompt(line)
-	}
-
-	// Reactivate script triggers as in Pascal TWX ProcessLine (mirrors Pascal TWXInterpreter.ActivateTriggers)
-	p.ActivateTriggers()
+	return ""
 }
 
-// processPrompt handles prompts that may not end in newlines (key TWX feature)
-func (p *TWXParser) processPrompt(line string) {
+// promptPatterns are the prefixes TWX's ProcessPrompt checks. These are the
+// only handlers that may run on a partial (not yet CR-terminated) line.
+var promptPatterns = []string{
+	"TradeWars Game",
+	"Trade Wars 2002 Game",
+	"Command [TL=",
+	"Probe entering sector :",
+	"Probe Self Destructs",
+	"Computer command [TL=",
+	"Citadel treasury contains",
+	"Stop in this sector",
+	"Engage the Autopilot?",
+	": ",
+}
+
+// processPartialPrompt handles a prompt that hasn't ended in a newline yet
+// (mirrors TWX ProcessPrompt: prompt checks first, then TextEvent)
+func (p *TWXParser) processPartialPrompt(line string) {
 	if line == "" {
 		return
 	}
 
-	// Fire TextEvent as in Pascal TWX ProcessPrompt (mirrors Pascal TWXInterpreter.TextEvent)
-	p.FireTextEvent(line, false)
+	for _, pattern := range promptPatterns {
+		if strings.HasPrefix(line, pattern) {
+			p.runHandlerFor(pattern, line)
+			break
+		}
+	}
 
-	// Check for prompt patterns
+	p.FireTextEvent(line, false)
+}
+
+// runHandlerFor runs the registered handler for an exact pattern
+func (p *TWXParser) runHandlerFor(pattern, line string) {
 	for _, ph := range p.handlers {
-		if strings.HasPrefix(line, ph.Pattern) {
+		if ph.Pattern == pattern {
 			ph.Handler(line)
 			return
 		}
 	}
 }
 
+// runLineHandlers runs the first handler whose pattern prefixes a complete
+// line, unless checkPatterns already ran that same handler for this line.
+func (p *TWXParser) runLineHandlers(line, alreadyHandled string) {
+	if line == "" {
+		return
+	}
+	for _, ph := range p.handlers {
+		if strings.HasPrefix(line, ph.Pattern) {
+			if ph.Pattern != alreadyHandled {
+				ph.Handler(line)
+			}
+			return
+		}
+	}
+}
+
 // checkPatterns checks for pattern matches in complete lines
-func (p *TWXParser) checkPatterns(line string) {
+func (p *TWXParser) checkPatterns(line string) string {
 	// Check for Stardock detection from 'V' screen first (Pascal: Copy(Line, 14, 8) = 'StarDock' and Copy(Line, 37, 6) = 'sector')
 	// Pascal uses 1-indexed strings, so position 14 = index 13, position 37 = index 36
 	// Need exact position matching as in Pascal for reliable detection
@@ -639,7 +695,7 @@ func (p *TWXParser) checkPatterns(line string) {
 			// Based on test pattern, "sector" should be around position 39 (0-indexed)
 			if len(line) >= 45 && strings.Contains(line[36:46], "sector") {
 				p.handleStardockDetection(line)
-				return
+				return "StarDock"
 			}
 		}
 	}
@@ -647,9 +703,10 @@ func (p *TWXParser) checkPatterns(line string) {
 	for _, ph := range p.handlers {
 		if strings.Contains(line, ph.Pattern) {
 			ph.Handler(line)
-			return
+			return ph.Pattern
 		}
 	}
+	return ""
 }
 
 // Handler implementations (core TWX parsing logic)
@@ -2351,8 +2408,8 @@ func (p *TWXParser) parseWarpConnections(warpData string) {
 		p.sectorTracker.SetWarps(warps)
 	}
 
-	// Update reverse warp connections in database for advanced pathfinding
-	p.updateReverseWarpConnections(p.currentSectorIndex, warps[:warpIndex])
+	// TWX does not write reverse warps into destination sectors (it keeps a
+	// separate warps-in index), so one-way warps stay one-way.
 }
 
 // validateWarpSector validates that a warp sector number is reasonable
@@ -2396,17 +2453,6 @@ func (p *TWXParser) sortWarps(warps []int) {
 	}
 }
 
-// updateReverseWarpConnections updates reverse warp connections for pathfinding
-func (p *TWXParser) updateReverseWarpConnections(fromSector int, warps []int) {
-	// For each destination sector, ensure it has a reverse warp back to this sector
-	// This mirrors the Pascal AddWarp logic for maintaining bidirectional connectivity
-	for _, toSector := range warps {
-		if toSector > 0 {
-			p.addReverseWarp(toSector, fromSector)
-		}
-	}
-}
-
 // addProbeWarp adds a one-way warp connection discovered by probe movement
 func (p *TWXParser) addProbeWarp(fromSector, toSector int) {
 	log.Info("PROBE WARP: addProbeWarp called", "from_sector", fromSector, "to_sector", toSector)
@@ -2446,50 +2492,6 @@ func (p *TWXParser) addProbeWarp(fromSector, toSector int) {
 		return
 	}
 	log.Info("PROBE WARP: Successfully saved probe warp", "from_sector", fromSector, "to_sector", toSector)
-}
-
-// addReverseWarp adds a reverse warp connection (mirrors Pascal AddWarp method)
-func (p *TWXParser) addReverseWarp(toSector, fromSector int) {
-	// Load the destination sector
-	sector, err := p.GetDatabase().LoadSector(toSector)
-	if err != nil {
-		return
-	}
-
-	// Check if reverse warp already exists
-	for _, existingWarp := range sector.Warp {
-		if existingWarp == fromSector {
-			return // Already exists
-		}
-	}
-
-	// Find insertion position (maintain sorted order like Pascal AddWarp)
-	insertPos := -1
-	for i, warp := range sector.Warp {
-		if warp == 0 || warp > fromSector {
-			insertPos = i
-			break
-		}
-	}
-
-	if insertPos >= 0 && insertPos < 6 {
-		// Shift existing warps right
-		for i := 5; i > insertPos; i-- {
-			sector.Warp[i] = sector.Warp[i-1]
-		}
-		sector.Warp[insertPos] = fromSector
-
-		// Mark as calculated data if not already explored
-		if sector.Explored == 0 { // EtNo
-			sector.Constellation = "???" + " (warp calc only)"
-			sector.Explored = 1 // EtCalc
-		}
-
-		// Save updated sector
-		if err := p.GetDatabase().SaveSector(sector, toSector); err != nil {
-		} else {
-		}
-	}
 }
 
 // ===== IModExtractor Interface Implementation =====

@@ -29,6 +29,11 @@ type VirtualMachine struct {
 	commands       map[string]*types.CommandDef
 	triggerManager types.TriggerManagerInterface // Per-script trigger manager (matches TWX architecture)
 
+	// triggersInactive mirrors TWX's TriggersActive (inverted so the zero
+	// value means active): after a trigger or waitfor fires, text triggers
+	// stay off for the rest of the line until ActivateTriggers runs.
+	triggersInactive bool
+
 	// Output handlers
 	outputHandler func(string) error
 	echoHandler   func(string) error
@@ -114,7 +119,7 @@ func (vm *VirtualMachine) Execute() error {
 	log.Info("VM.Execute: starting execution loop", "script", scriptName, "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
 
 	for vm.state.IsRunning() && !vm.state.IsWaiting() {
-		log.Info("VM.Execute: executing step", "script", scriptName, "position", vm.state.Position)
+		log.Debug("VM.Execute: executing step", "script", scriptName, "position", vm.state.Position)
 
 		if err := vm.execution.ExecuteStep(); err != nil {
 			log.Info("VM.Execute: ExecuteStep returned error", "script", scriptName, "error", err)
@@ -218,6 +223,15 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 	savedPosition := vm.state.Position
 	savedRunning := vm.state.IsRunning()
 
+	// A pending waitfor survives a trigger jump (TWX keeps FWaitForActive):
+	// lift it so the handler can run, and re-arm it afterwards unless the
+	// handler set its own waitfor.
+	savedWaitText := ""
+	if vm.state.IsWaiting() {
+		savedWaitText = vm.state.WaitText
+		vm.state.ClearWait()
+	}
+
 	// Jump to the label immediately (no delayed jump)
 	newPos := vm.execution.FindLabel(label)
 
@@ -242,10 +256,10 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 	// This is necessary because triggers must execute even when the script is paused
 	vm.state.SetRunning()
 
-	log.Info("About to execute ", "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
+	log.Debug("About to execute ", "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
 	// Execute until we hit a pause, halt, or return
 	for vm.state.IsRunning() && !vm.state.IsWaiting() && !vm.state.IsPaused() {
-		log.Info("Executing somehow")
+		log.Debug("Executing somehow")
 		if err := vm.execution.ExecuteStep(); err != nil {
 			log.Info("VM.GotoAndExecuteSync: ExecuteStep returned error", "script", scriptName, "error", err)
 
@@ -269,6 +283,21 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 			log.Info("VM.GotoAndExecuteSync: trigger handler paused or waiting for input", "script", scriptName)
 			break
 		}
+	}
+
+	// Re-arm the waitfor that was pending when the trigger fired. The script
+	// resumes from wherever the handler paused once the text arrives.
+	if savedWaitText != "" && !vm.state.IsWaiting() && !vm.state.IsHalted() {
+		if vm.state.IsPaused() {
+			// PAUSE leaves the position on itself; resume after it
+			vm.state.Position++
+		} else if vm.state.IsRunning() && !vm.waitingForInput {
+			// Handler ended via RETURN: go back to just after the waitfor
+			vm.state.Position = savedPosition
+		}
+		vm.state.SetWaiting(savedWaitText)
+		log.Info("VM.GotoAndExecuteSync: re-armed pending waitfor", "script", scriptName, "waitText", savedWaitText)
+		return nil
 	}
 
 	// Restore execution state after trigger handler completes
@@ -513,41 +542,57 @@ func (vm *VirtualMachine) GetActiveTriggersCount() int {
 // Text processing - ProcessTriggers method removed, logic moved to ProcessIncomingText for TWX compatibility
 
 func (vm *VirtualMachine) ProcessIncomingText(text string) error {
-	scriptName := "unknown"
-	if vm.script != nil {
-		scriptName = vm.script.GetName()
+	// Mirrors TWX TScript.TextEvent: waitfor first (not gated), then text
+	// triggers if they are active for this line.
+	if vm.state.IsWaiting() && vm.state.WaitText != "" && strings.Contains(text, vm.state.WaitText) {
+		vm.triggersInactive = true
+		vm.state.ClearWait()
+		// The wait may have been re-armed after a trigger handler paused the
+		// script; matching it resumes execution either way.
+		vm.state.SetRunning()
+		// Resume execution - the position was already advanced by ExecuteStep
+		return vm.Execute()
 	}
 
-	// 1. Process TextLine triggers first (like TWX TextLineEvent)
-	textLineTriggerFired, err := vm.triggerManager.ProcessTextLine(text)
-	if err != nil {
-		log.Error("VM.ProcessIncomingText: error processing TextLine triggers", "script", scriptName, "error", err)
-		return err
+	if vm.triggersInactive {
+		return nil
 	}
-
-	// Check if we're waiting for specific text (like TWX WaitFor)
-	if vm.state.IsWaiting() && vm.state.WaitText != "" {
-		log.Info("VM.ProcessIncomingText: checking if text contains waitfor trigger", "script", scriptName, "text", text, "waitforTrigger", vm.state.WaitText)
-		// Use substring matching like TWX does with Pos(FWaitText, Text) > 0
-		if strings.Contains(text, vm.state.WaitText) {
-			log.Info("VM.ProcessIncomingText: TRIGGER MATCHED! Continuing script execution", "script", scriptName)
-			vm.state.ClearWait()
-			// Resume execution - the position was already advanced by ExecuteStep
-			return vm.Execute()
-		} else {
-			log.Info("VM.ProcessIncomingText: trigger not found, still waiting", "script", scriptName)
-		}
+	fired, err := vm.triggerManager.ProcessText(text)
+	if fired {
+		vm.triggersInactive = true
 	}
+	return err
+}
 
-	// 3. Only process Text triggers if TextLine trigger didn't fire (matches TWX behavior)
-	if !textLineTriggerFired {
-		log.Debug("VM.ProcessIncomingText: processing Text triggers (no TextLineTrigger fired)", "script", scriptName)
-		return vm.triggerManager.ProcessText(text)
-	} else {
-		log.Debug("VM.ProcessIncomingText: skipping Text triggers (TextLineTrigger fired)", "script", scriptName)
+// ProcessTextLine fires text line triggers for a complete line (TWX
+// TScript.TextLineEvent). Returns whether one fired.
+func (vm *VirtualMachine) ProcessTextLine(line string) (bool, error) {
+	if vm.triggersInactive {
+		return false, nil
 	}
+	fired, err := vm.triggerManager.ProcessTextLine(line)
+	if fired {
+		vm.triggersInactive = true
+	}
+	return fired, err
+}
 
-	return nil
+// ProcessTextOut fires text out triggers for outgoing text. TWX does not gate
+// these on TriggersActive.
+func (vm *VirtualMachine) ProcessTextOut(text string) (bool, error) {
+	return vm.triggerManager.ProcessTextOut(text)
+}
+
+// ProcessEvent fires event triggers for a program event
+func (vm *VirtualMachine) ProcessEvent(eventName string) error {
+	return vm.triggerManager.ProcessEvent(eventName)
+}
+
+// ActivateTriggers re-enables text triggers at the end of a line and fires
+// any due delay triggers (TWX TModInterpreter.ActivateTriggers)
+func (vm *VirtualMachine) ActivateTriggers() error {
+	vm.triggersInactive = false
+	return vm.triggerManager.ProcessDelayTriggers()
 }
 
 // Error handling

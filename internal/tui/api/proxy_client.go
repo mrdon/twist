@@ -2,66 +2,75 @@ package api
 
 import (
 	"errors"
+	"sync"
+
 	coreapi "twist/internal/api"
 	"twist/internal/api/factory"
+	"twist/internal/log"
 )
 
-// ProxyClient manages ProxyAPI connections for TUI
+// ProxyClient manages ProxyAPI connections for TUI. It is used from the UI
+// thread, connect goroutines and panel animation, so access is locked.
 type ProxyClient struct {
+	mu         sync.RWMutex
 	currentAPI coreapi.ProxyAPI // Current active connection (nil if disconnected)
 }
 
 // NewProxyClient creates a new proxy client
 func NewProxyClient() *ProxyClient {
-	return &ProxyClient{
-		currentAPI: nil,
-	}
+	return &ProxyClient{}
 }
 
 func (pc *ProxyClient) Connect(address string, tuiAPI coreapi.TuiAPI) error {
-	// Use static Connect function to create new ProxyAPI instance
-	// Static function never returns errors - all failures go via callbacks
-	proxyAPI := factory.Connect(address, tuiAPI)
-
-	// Store the connected API instance
-	pc.currentAPI = proxyAPI
-	return nil
+	return pc.ConnectWithScript(address, tuiAPI, "")
 }
 
 func (pc *ProxyClient) ConnectWithScript(address string, tuiAPI coreapi.TuiAPI, scriptName string) error {
-	// Use Connect function with ConnectOptions to load initial script
+	// Close any existing connection first so two proxies never feed the same TUI
+	if err := pc.Disconnect(); err != nil {
+		log.Warn("Error closing previous connection", "error", err)
+	}
+
 	connectOpts := &coreapi.ConnectOptions{ScriptName: scriptName}
 	proxyAPI := factory.Connect(address, tuiAPI, connectOpts)
+	if proxyAPI == nil {
+		// Failure already reported via tuiAPI.OnConnectionError
+		return nil
+	}
 
-	// Store the connected API instance
+	pc.mu.Lock()
 	pc.currentAPI = proxyAPI
+	pc.mu.Unlock()
 	return nil
 }
 
 func (pc *ProxyClient) Disconnect() error {
-	if pc.currentAPI == nil {
+	pc.mu.Lock()
+	current := pc.currentAPI
+	pc.currentAPI = nil
+	pc.mu.Unlock()
+
+	if current == nil {
 		return nil
 	}
-
-	err := pc.currentAPI.Disconnect()
-	pc.currentAPI = nil // Clear reference after disconnect
-	return err
+	return current.Disconnect()
 }
 
 func (pc *ProxyClient) IsConnected() bool {
-	if pc.currentAPI == nil {
-		return false
-	}
-	return pc.currentAPI.IsConnected()
+	current := pc.GetCurrentAPI()
+	return current != nil && current.IsConnected()
 }
 
 func (pc *ProxyClient) SendData(data []byte) error {
-	if pc.currentAPI == nil {
+	current := pc.GetCurrentAPI()
+	if current == nil {
 		return errors.New("not connected")
 	}
-	return pc.currentAPI.SendData(data)
+	return current.SendData(data)
 }
 
 func (pc *ProxyClient) GetCurrentAPI() coreapi.ProxyAPI {
+	pc.mu.RLock()
+	defer pc.mu.RUnlock()
 	return pc.currentAPI
 }

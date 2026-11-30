@@ -158,7 +158,7 @@ func (p *Pipeline) processDataSync(rawData []byte) {
 			// SINGLE PROCESSING PATH like TWX Pascal: let TWX parser handle everything
 			// This will update CURRENTLINE AND fire script triggers in correct sequence
 			if p.twxParser != nil {
-				p.twxParser.ProcessInBound(line)
+				p.processLineSafe(line)
 			}
 		}
 
@@ -169,6 +169,18 @@ func (p *Pipeline) processDataSync(rawData []byte) {
 		p.bytesProcessed += uint64(len(rawData))
 		p.batchesProcessed++
 	}
+}
+
+// processLineSafe feeds one line to the parser, containing any panic (e.g. a
+// parser handler running before the game database is loaded) to that line so
+// the connection and the remaining output survive.
+func (p *Pipeline) processLineSafe(line string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("PANIC in parser", "function", "ProcessInBound", "error", r, "line", line)
+		}
+	}()
+	p.twxParser.ProcessInBound(line)
 }
 
 // SendTelnetNegotiation sends initial telnet negotiation
@@ -190,8 +202,10 @@ func (p *Pipeline) GetParser() *TWXParser {
 // This is used for script echo output that should display in the terminal but not go to the server
 func (p *Pipeline) InjectTUIData(data []byte) {
 	if p.tuiAPI != nil {
-		// Apply the same character encoding conversion as the normal pipeline
-		decoded, err := p.decoder.Bytes(data)
+		// Apply the same character encoding conversion as the normal pipeline.
+		// Use a fresh decoder: this is called from goroutines other than the
+		// read loop, and decoders are not safe for concurrent use.
+		decoded, err := charmap.CodePage437.NewDecoder().Bytes(data)
 		if err != nil {
 			decoded = data
 		}

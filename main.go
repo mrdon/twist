@@ -65,16 +65,6 @@ func runTUI(scriptName string) {
 		fmt.Printf("Warning: Could not configure debug logging to file: %v\n", err)
 	}
 
-	// Set up signal handlers to catch segfaults and other crashes
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGSEGV, syscall.SIGABRT, syscall.SIGTERM, syscall.SIGINT, syscall.SIGKILL)
-	go func() {
-		sig := <-signalChan
-		log.Error("SIGNAL RECEIVED", "signal", sig.String(), "stack", string(debug.Stack()))
-		fmt.Fprintf(os.Stderr, "Application received signal %s. See twist_debug.log for details.\n", sig.String())
-		os.Exit(1)
-	}()
-
 	// Add a deadlock detector - log every 30 seconds that we're alive
 	go func() {
 		for {
@@ -95,6 +85,19 @@ func runTUI(scriptName string) {
 	app := tui.NewApplication()
 	app.SetVersionInfo(version, commit, date)
 	app.SetInitialScript(scriptName)
+
+	// On termination signals, shut down through the app so tview restores the
+	// terminal (raw mode / alternate screen) and the database is closed.
+	// Crashes like SIGSEGV are left to the Go runtime, which prints the real
+	// stack trace.
+	signalChan := make(chan os.Signal, 1)
+	signal.Notify(signalChan, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	go func() {
+		sig := <-signalChan
+		log.Info("Signal received, shutting down", "signal", sig.String())
+		app.Exit()
+	}()
+
 	if err := app.Run(); err != nil {
 		fmt.Printf("Error running program: %v\n", err)
 		os.Exit(1)

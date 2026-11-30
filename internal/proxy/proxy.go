@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -75,12 +76,29 @@ func (s *DisconnectedState) Close() error {
 	return nil // Nothing to close
 }
 
+// lockedWriter serializes writes to the server connection. The connection is
+// written from the input goroutine, script/menu callers, and telnet replies on
+// the read goroutine, so every write must go through this lock.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  *bufio.Writer
+}
+
+func (l *lockedWriter) Write(data []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, err := l.w.Write(data); err != nil {
+		return err
+	}
+	return l.w.Flush()
+}
+
 // ConnectedState represents the proxy when connected to a server
 type ConnectedState struct {
 	// Network components
 	conn     net.Conn
 	reader   *bufio.Reader
-	writer   *bufio.Writer
+	writer   *lockedWriter
 	pipeline *streaming.Pipeline
 
 	// Processing components - always present when connected
@@ -88,7 +106,7 @@ type ConnectedState struct {
 	gameDetector  *GameDetector
 }
 
-func NewConnectedState(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, pipeline *streaming.Pipeline, scriptManager *scripting.ScriptManager, gameDetector *GameDetector) *ConnectedState {
+func NewConnectedState(conn net.Conn, reader *bufio.Reader, writer *lockedWriter, pipeline *streaming.Pipeline, scriptManager *scripting.ScriptManager, gameDetector *GameDetector) *ConnectedState {
 	return &ConnectedState{
 		conn:          conn,
 		reader:        reader,
@@ -130,11 +148,7 @@ func (s *ConnectedState) GetParser() *streaming.TWXParser {
 }
 
 func (s *ConnectedState) writeServerData(data string) error {
-	_, err := s.writer.WriteString(data)
-	if err != nil {
-		return err
-	}
-	return s.writer.Flush()
+	return s.writer.Write([]byte(data))
 }
 
 func (s *ConnectedState) readServerData(buffer []byte) (int, error) {
@@ -197,6 +211,32 @@ type Proxy struct {
 
 	// Input handler state
 	inputHandlerStarted bool
+
+	// dbMu guards db, which is swapped by the game detector callback while the
+	// read goroutine is using it
+	dbMu     sync.RWMutex
+	forcedDB bool // --database was given; don't let game detection replace it
+
+	// Shutdown coordination: closed exactly once by shutdown()
+	done         chan struct{}
+	shutdownOnce sync.Once
+}
+
+// getDB returns the current database under lock (may be nil before game detection)
+func (p *Proxy) getDB() database.Database {
+	p.dbMu.RLock()
+	defer p.dbMu.RUnlock()
+	return p.db
+}
+
+// reportError sends an error without ever blocking the caller. errorChan has no
+// guaranteed reader, so a blocking send would eventually deadlock input handling.
+func (p *Proxy) reportError(err error) {
+	log.Warn("Proxy error", "error", err)
+	select {
+	case p.errorChan <- err:
+	default:
+	}
 }
 
 // State helper methods
@@ -242,6 +282,7 @@ func New(conn net.Conn, address string, tuiAPI api.TuiAPI, options *api.ConnectO
 
 	// Initialize database
 	var db database.Database
+	forcedDB := false
 	if options.DatabasePath != "" {
 		// Use forced database path
 		log.Info("Using forced database path", "path", options.DatabasePath)
@@ -251,26 +292,22 @@ func New(conn net.Conn, address string, tuiAPI api.TuiAPI, options *api.ConnectO
 				panic(fmt.Errorf("failed to load forced database %s: %w", options.DatabasePath, err))
 			}
 		}
+		forcedDB = true
 	}
 	// Note: If no forced database, it will be set up via game detector callbacks
 
 	// Create readers and writer for the connection
 	reader := bufio.NewReader(conn)
-	writer := bufio.NewWriter(conn)
-
-	writerFunc := func(data []byte) error {
-		_, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		return writer.Flush()
-	}
+	writer := &lockedWriter{w: bufio.NewWriter(conn)}
+	writerFunc := writer.Write
 
 	p := &Proxy{
 		outputChan:     make(chan string, 100),
 		inputChan:      make(chan string, 100),
 		errorChan:      make(chan error, 100),
+		done:           make(chan struct{}),
 		db:             db,
+		forcedDB:       forcedDB,
 		tuiAPI:         tuiAPI,
 		gameDetector:   gameDetector,
 		currentAddress: address,
@@ -282,7 +319,7 @@ func New(conn net.Conn, address string, tuiAPI api.TuiAPI, options *api.ConnectO
 	p.terminalMenuManager = menu.NewTerminalMenuManager(
 		p.injectTUIData,
 		func() menu.ScriptManagerInterface { return p.scriptManager },
-		func() interface{} { return p.db },
+		func() interface{} { return p.getDB() },
 		p.SendInput,
 		p.SendToServer,
 	)
@@ -309,7 +346,7 @@ func New(conn net.Conn, address string, tuiAPI api.TuiAPI, options *api.ConnectO
 	gameDetector.SetDatabaseStateChangedCallback(p.onDatabaseStateChanged)
 
 	// Create pipeline with established connection (immutable)
-	pipeline := streaming.NewPipeline(p.tuiAPI, func() database.Database { return p.db }, p.scriptManager, p, p.gameDetector, writerFunc)
+	pipeline := streaming.NewPipeline(p.tuiAPI, p.getDB, p.scriptManager, p, p.gameDetector, writerFunc)
 
 	// Create connected state with pipeline
 	connectedState := NewConnectedState(conn, reader, writer, pipeline, p.scriptManager, p.gameDetector)
@@ -346,35 +383,42 @@ func New(conn net.Conn, address string, tuiAPI api.TuiAPI, options *api.ConnectO
 }
 
 func (p *Proxy) Disconnect() error {
-	if !p.getState().IsConnected() {
-		return nil
-	}
-
-	// Transition to disconnected state first - this closes the connection
-	// and causes handleOutput() to exit naturally
-	p.setState(NewDisconnectedState())
-
-	// Stop all scripts
-	if p.scriptManager != nil {
-		p.scriptManager.Stop()
-	}
-
-	// Close game detector
-	if p.gameDetector != nil {
-		p.gameDetector.Close()
-	}
-
-	// Close database to properly release resources
-	if p.db != nil {
-		if err := p.db.CloseDatabase(); err != nil {
-			log.Info("Error closing database during disconnect", "error", err)
-		}
-	}
-
-	// Notify TuiAPI about disconnection
-	p.tuiAPI.OnConnectionStatusChanged(api.ConnectionStatusDisconnected, "")
-
+	p.shutdown()
 	return nil
+}
+
+// shutdown tears down the connection and all per-connection resources exactly
+// once. It runs both for a user-initiated Disconnect and when the server drops
+// the connection, so the TUI is always told.
+func (p *Proxy) shutdown() {
+	p.shutdownOnce.Do(func() {
+		log.Info("Proxy shutting down", "address", p.currentAddress)
+
+		// Closing the connection makes handleOutput's read fail and exit
+		p.setState(NewDisconnectedState())
+		close(p.done)
+
+		if p.scriptManager != nil {
+			p.scriptManager.Stop()
+		}
+		if p.gameDetector != nil {
+			p.gameDetector.Close()
+		}
+
+		p.dbMu.Lock()
+		db := p.db
+		p.db = nil
+		p.dbMu.Unlock()
+		if db != nil {
+			if err := db.CloseDatabase(); err != nil {
+				log.Info("Error closing database during disconnect", "error", err)
+			}
+		}
+
+		if p.tuiAPI != nil {
+			p.tuiAPI.OnConnectionStatusChanged(api.ConnectionStatusDisconnected, "")
+		}
+	})
 }
 
 func (p *Proxy) IsConnected() bool {
@@ -384,8 +428,9 @@ func (p *Proxy) IsConnected() bool {
 func (p *Proxy) SendInput(input string) {
 	select {
 	case p.inputChan <- input:
+	case <-p.done:
 	default:
-		// Channel full, drop input
+		log.Warn("Input channel full, dropping input", "len", len(input))
 	}
 }
 
@@ -407,7 +452,7 @@ func (p *Proxy) SendToServer(input string) {
 	// State handles all processing internally - no nil checks needed
 	err := state.SendToServer(input)
 	if err != nil {
-		p.errorChan <- fmt.Errorf("write error: %w", err)
+		p.reportError(fmt.Errorf("write error: %w", err))
 	}
 }
 
@@ -422,7 +467,13 @@ func (p *Proxy) GetErrorChan() <-chan error {
 // GetTerminal method removed - TUI now owns the terminal buffer
 
 func (p *Proxy) handleInput() {
-	for input := range p.inputChan {
+	for {
+		var input string
+		select {
+		case input = <-p.inputChan:
+		case <-p.done:
+			return
+		}
 		state := p.getState()
 		connected := state.IsConnected()
 
@@ -439,7 +490,7 @@ func (p *Proxy) handleInput() {
 			err := p.terminalMenuManager.MenuText(input)
 			if err != nil {
 				// Menu processing error - log but continue
-				p.errorChan <- fmt.Errorf("menu processing error: %w", err)
+				p.reportError(fmt.Errorf("menu processing error: %w", err))
 			}
 			// Don't send menu input to server
 			continue
@@ -463,12 +514,21 @@ func (p *Proxy) handleInput() {
 
 		err := state.writeServerData(input)
 		if err != nil {
-			p.errorChan <- fmt.Errorf("write error: %w", err)
+			p.reportError(fmt.Errorf("write error: %w", err))
 		}
 	}
 }
 
 func (p *Proxy) handleOutput() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("PANIC in handleOutput", "function", "handleOutput", "error", r)
+		}
+		// Connection lost (or closed by Disconnect): tear everything down and
+		// notify the TUI. shutdown() is idempotent.
+		p.shutdown()
+	}()
+
 	// Use a buffer for continuous reading
 	buffer := make([]byte, 4096)
 
@@ -488,11 +548,10 @@ func (p *Proxy) handleOutput() {
 		n, err := connectedState.readServerData(buffer)
 		if err != nil {
 			// Read error in handleOutput - connection likely closed
-			if err.Error() != "EOF" {
-				p.errorChan <- fmt.Errorf("read error: %w", err)
+			if !errors.Is(err, io.EOF) {
+				p.reportError(fmt.Errorf("read error: %w", err))
 			} else {
-				// Got EOF, sending to error channel
-				p.errorChan <- fmt.Errorf("connection closed: %w", err)
+				p.reportError(fmt.Errorf("connection closed: %w", err))
 			}
 			break
 		}
@@ -503,10 +562,6 @@ func (p *Proxy) handleOutput() {
 			connectedState.processServerData(rawData)
 		}
 	}
-
-	// If we exit the loop, it means connection was lost
-	// handleOutput exiting, setting disconnected state
-	p.setState(NewDisconnectedState())
 }
 
 // injectInboundData injects data into the inbound stream as if it came from the server
@@ -608,7 +663,7 @@ func (p *Proxy) StopAllScripts() error {
 
 // GetDatabase returns the database for API access
 func (p *Proxy) GetDatabase() database.Database {
-	return p.db
+	return p.getDB()
 }
 
 // GetParser returns the TWX parser for accessing live game state
@@ -618,16 +673,21 @@ func (p *Proxy) GetParser() *streaming.TWXParser {
 
 // GetSector returns sector data using database LoadSector method
 func (p *Proxy) GetSector(sectorNum int) (database.TSector, error) {
-	return p.db.LoadSector(sectorNum)
+	db := p.getDB()
+	if db == nil {
+		return database.TSector{}, errors.New("database not available")
+	}
+	return db.LoadSector(sectorNum)
 }
 
 // GetCurrentSector returns the current sector number from database (like TWX Database.pas)
 func (p *Proxy) GetCurrentSector() (int, error) {
-	if p.db == nil {
+	db := p.getDB()
+	if db == nil {
 		return 0, fmt.Errorf("database not available")
 	}
 
-	playerStats, err := p.db.LoadPlayerStats()
+	playerStats, err := db.LoadPlayerStats()
 	if err != nil {
 		return 0, err
 	}
@@ -653,11 +713,12 @@ func (p *Proxy) SetCurrentSector(sectorNum int) {
 
 // GetPlayerName returns the current player name from database (like TWX Database.pas)
 func (p *Proxy) GetPlayerName() string {
-	if p.db == nil {
+	db := p.getDB()
+	if db == nil {
 		return ""
 	}
 
-	playerStats, err := p.db.LoadPlayerStats()
+	playerStats, err := db.LoadPlayerStats()
 	if err != nil {
 		return ""
 	}
@@ -673,36 +734,29 @@ func (p *Proxy) SetPlayerName(name string) {
 // onDatabaseLoaded is called when the game detector loads a database
 func (p *Proxy) onDatabaseLoaded(db database.Database, scriptManager *scripting.ScriptManager) error {
 	log.Info("onDatabaseLoaded: callback triggered", "db", db)
-	// Update proxy state with new database
+	if p.forcedDB {
+		log.Info("onDatabaseLoaded: ignoring detected database, --database was forced")
+		return nil
+	}
+
+	// Swap the database under lock. The parser reads it through p.getDB on
+	// every access, so the existing pipeline picks it up without being
+	// rebuilt (rebuilding threw away partial-line and telnet state mid-stream).
+	p.dbMu.Lock()
+	old := p.db
 	p.db = db
+	p.dbMu.Unlock()
+	if old != nil && old != db {
+		if err := old.CloseDatabase(); err != nil {
+			log.Warn("onDatabaseLoaded: error closing previous database", "error", err)
+		}
+	}
 
 	// Update existing script manager with new database instead of replacing it
 	if p.scriptManager != nil {
 		// Update the script manager's database reference directly
 		p.scriptManager.SetDatabase(db)
 		p.scriptManager.SetupConnections(p.SendInput, p.SendToTUI, nil)
-	}
-
-	// If we have a connected state, update its pipeline without recreating the state
-	currentState := p.getState()
-	if connectedState, ok := currentState.(*ConnectedState); ok {
-		// Stop the old pipeline first
-		if connectedState.pipeline != nil {
-			connectedState.pipeline.Stop()
-		}
-
-		// Create new pipeline with same writer function
-		writerFunc := func(data []byte) error {
-			_, err := connectedState.writer.Write(data)
-			if err != nil {
-				return err
-			}
-			return connectedState.writer.Flush()
-		}
-
-		newPipeline := streaming.NewPipeline(p.tuiAPI, func() database.Database { return p.db }, p.scriptManager, p, p.gameDetector, writerFunc)
-		connectedState.pipeline = newPipeline
-		newPipeline.Start()
 	}
 
 	return nil
@@ -763,7 +817,7 @@ func (p *Proxy) handleScriptInput(input string) bool {
 								// Send completed input to script
 								err := internalEngine.ResumeScriptWithInput(script.GetID(), value)
 								if err != nil {
-									p.errorChan <- fmt.Errorf("failed to resume script with input: %w", err)
+									p.reportError(fmt.Errorf("failed to resume script with input: %w", err))
 								}
 								return nil
 							})
@@ -796,7 +850,8 @@ func (p *Proxy) SendData(data []byte) error {
 
 // GetSectorInfo returns information about a specific sector
 func (p *Proxy) GetSectorInfo(sectorNum int) (api.SectorInfo, error) {
-	if p.db == nil {
+	db := p.getDB()
+	if db == nil {
 		return api.SectorInfo{Number: sectorNum}, errors.New("database not available")
 	}
 
@@ -805,7 +860,7 @@ func (p *Proxy) GetSectorInfo(sectorNum int) (api.SectorInfo, error) {
 		return api.SectorInfo{Number: sectorNum}, errors.New("invalid sector number")
 	}
 
-	sectorInfo, err := p.db.GetSectorInfo(sectorNum)
+	sectorInfo, err := db.GetSectorInfo(sectorNum)
 	if err != nil {
 		return api.SectorInfo{}, err
 	}
@@ -815,7 +870,8 @@ func (p *Proxy) GetSectorInfo(sectorNum int) (api.SectorInfo, error) {
 
 // GetPortInfo returns port information for a specific sector
 func (p *Proxy) GetPortInfo(sectorNum int) (*api.PortInfo, error) {
-	if p.db == nil {
+	db := p.getDB()
+	if db == nil {
 		return nil, errors.New("database not available")
 	}
 
@@ -824,7 +880,7 @@ func (p *Proxy) GetPortInfo(sectorNum int) (*api.PortInfo, error) {
 		return nil, errors.New("invalid sector number")
 	}
 
-	portInfo, err := p.db.GetPortInfo(sectorNum)
+	portInfo, err := db.GetPortInfo(sectorNum)
 	if err != nil {
 		return nil, err
 	}
@@ -848,11 +904,12 @@ func (p *Proxy) GetPlayerInfo() (api.PlayerInfo, error) {
 
 // GetPlayerStats returns the current player statistics
 func (p *Proxy) GetPlayerStats() (*api.PlayerStatsInfo, error) {
-	if p.db == nil {
+	db := p.getDB()
+	if db == nil {
 		return nil, errors.New("database not available")
 	}
 
-	apiStats, err := p.db.GetPlayerStatsInfo()
+	apiStats, err := db.GetPlayerStatsInfo()
 	if err != nil {
 		return nil, err
 	}

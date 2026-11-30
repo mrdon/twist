@@ -108,13 +108,13 @@ func (sep *ScriptEventProcessor) ProcessLineWithScriptEvents(line string) error 
 	// AutoTextEvent is NOT fired for complete lines, only for prompts
 
 	// Fire TextLineEvent (mirrors Pascal ProcessLine)
-	textLineTriggerFired, err := sep.FireTextLineEvent(line, false)
-	if err != nil {
+	if _, err := sep.FireTextLineEvent(line, false); err != nil {
 		return err
 	}
 
-	// If a TextLineTrigger fired, skip Text event processing (waitfor) - matches TWX behavior
-	if !textLineTriggerFired {
+	// TextEvent always fires; a fired TextLineTrigger gates text triggers
+	// in the VM for the rest of the line, as in TWX
+	{
 		// Fire TextEvent (mirrors Pascal ProcessPrompt)
 		if err := sep.FireTextEvent(line, false); err != nil {
 			return err

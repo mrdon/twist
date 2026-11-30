@@ -11,9 +11,13 @@ import (
 	"twist/internal/proxy/scripting/types"
 )
 
-// Manager manages script triggers
+// Manager manages one script's triggers with TWX semantics (Script.pas
+// CheckTriggers): triggers are checked in the order they were created, only
+// the first match fires, and a fired trigger's lifecycle is consumed (the
+// default lifecycle of 1 makes triggers one-shot).
 type Manager struct {
 	triggers map[string]types.TriggerInterface
+	order    []string // trigger IDs in creation order
 	mutex    sync.RWMutex
 	vm       types.VMInterface
 	nextID   int
@@ -28,13 +32,18 @@ func NewManager(vm types.VMInterface) *Manager {
 	}
 }
 
-// AddTrigger adds a trigger to the manager
+// AddTrigger adds a trigger. Like TWX, reusing a live trigger name is an error.
 func (m *Manager) AddTrigger(trigger types.TriggerInterface) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	m.triggers[trigger.GetID()] = trigger
-	log.Info("TRIGGER REGISTERED", "id", trigger.GetID(), "type", trigger.GetType(), "pattern", trigger.GetValue(), "label", trigger.GetLabel())
+	id := trigger.GetID()
+	if _, exists := m.triggers[id]; exists {
+		return fmt.Errorf("Trigger already exists: '%s'", id)
+	}
+	m.triggers[id] = trigger
+	m.order = append(m.order, id)
+	log.Debug("TRIGGER REGISTERED", "id", id, "type", trigger.GetType(), "pattern", trigger.GetValue(), "label", trigger.GetLabel())
 	return nil
 }
 
@@ -42,14 +51,21 @@ func (m *Manager) AddTrigger(trigger types.TriggerInterface) error {
 func (m *Manager) RemoveTrigger(id string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-
-	if trigger, exists := m.triggers[id]; exists {
-		log.Info("TRIGGER REMOVED", "id", id, "type", trigger.GetType(), "pattern", trigger.GetValue())
-		delete(m.triggers, id)
-	} else {
-		log.Warn("TRIGGER NOT FOUND FOR REMOVAL", "id", id)
-	}
+	m.removeLocked(id)
 	return nil
+}
+
+func (m *Manager) removeLocked(id string) {
+	if _, exists := m.triggers[id]; !exists {
+		return
+	}
+	delete(m.triggers, id)
+	for i, oid := range m.order {
+		if oid == id {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			break
+		}
+	}
 }
 
 // RemoveAllTriggers removes all triggers
@@ -58,6 +74,7 @@ func (m *Manager) RemoveAllTriggers() error {
 	defer m.mutex.Unlock()
 
 	m.triggers = make(map[string]types.TriggerInterface)
+	m.order = nil
 	return nil
 }
 
@@ -81,169 +98,79 @@ func (m *Manager) GetAllTriggers() map[string]types.TriggerInterface {
 	return result
 }
 
-// ProcessText processes incoming text against text triggers
-func (m *Manager) ProcessText(text string) error {
+// ordered returns the active triggers of a type in creation order
+func (m *Manager) ordered(triggerType types.TriggerType) []types.TriggerInterface {
 	m.mutex.RLock()
-	triggers := make([]types.TriggerInterface, 0)
-	for _, trigger := range m.triggers {
-		if trigger.GetType() == types.TriggerText && trigger.IsActive() {
-			triggers = append(triggers, trigger)
+	defer m.mutex.RUnlock()
+
+	result := make([]types.TriggerInterface, 0, len(m.order))
+	for _, id := range m.order {
+		if t := m.triggers[id]; t != nil && t.GetType() == triggerType && t.IsActive() {
+			result = append(result, t)
 		}
 	}
-	m.mutex.RUnlock()
-
-	log.Debug("TRIGGER ProcessText", "text", text, "textTriggerCount", len(triggers))
-
-	for _, trigger := range triggers {
-		if trigger.Matches(text) {
-			log.Info("TEXT TRIGGER FIRED", "id", trigger.GetID(), "pattern", trigger.GetValue(), "text", text)
-			if err := trigger.Execute(m.vm); err != nil {
-				return err
-			}
-
-			// Handle lifecycle
-			if trigger.GetLifeCycle() > 0 {
-				// Decrement lifecycle and remove if expired
-				if lifecycleTrigger, ok := trigger.(*types.TextTrigger); ok {
-					lifecycleTrigger.LifeCycle--
-					if lifecycleTrigger.LifeCycle <= 0 {
-						m.RemoveTrigger(trigger.GetID())
-					}
-				}
-			}
-		}
-	}
-
-	return nil
+	return result
 }
 
-// ProcessTextLine processes incoming text line against text line triggers
-// Returns (matched, error) - matched=true if any TextLineTrigger fired
+// consumeLifeCycle decrements a fired trigger's lifecycle and removes it when
+// it reaches zero. Done before the handler runs, as in TWX, so the handler can
+// re-register a trigger with the same name.
+func (m *Manager) consumeLifeCycle(trigger types.TriggerInterface) {
+	lc, ok := trigger.(interface{ DecrementLifeCycle() int })
+	if !ok || trigger.GetLifeCycle() <= 0 {
+		return
+	}
+	if lc.DecrementLifeCycle() <= 0 {
+		m.RemoveTrigger(trigger.GetID())
+	}
+}
+
+// fireFirst fires the first matching trigger of a type. Returns whether one fired.
+func (m *Manager) fireFirst(triggerType types.TriggerType, text string) (bool, error) {
+	for _, trigger := range m.ordered(triggerType) {
+		if !trigger.Matches(text) {
+			continue
+		}
+		log.Debug("TRIGGER FIRED", "id", trigger.GetID(), "type", triggerType, "pattern", trigger.GetValue())
+		m.consumeLifeCycle(trigger)
+		return true, trigger.Execute(m.vm)
+	}
+	return false, nil
+}
+
+// ProcessText fires the first matching text trigger
+func (m *Manager) ProcessText(text string) (bool, error) {
+	return m.fireFirst(types.TriggerText, text)
+}
+
+// ProcessTextLine fires the first matching text line trigger.
+// Returns (matched, error) - matched=true if a TextLineTrigger fired
 func (m *Manager) ProcessTextLine(line string) (bool, error) {
-	m.mutex.RLock()
-	triggers := make([]types.TriggerInterface, 0)
-	for _, trigger := range m.triggers {
-		if trigger.GetType() == types.TriggerTextLine && trigger.IsActive() {
-			triggers = append(triggers, trigger)
-		}
-	}
-	m.mutex.RUnlock()
-
-	log.Debug("TRIGGER ProcessTextLine", "line", line, "textLineTriggerCount", len(triggers))
-
-	matched := false
-	for _, trigger := range triggers {
-		log.Debug("TEXTLINE TRIGGER CHECKING", "id", trigger.GetID(), "pattern", trigger.GetValue(), "line", line, "active", trigger.IsActive())
-		if trigger.Matches(line) {
-			log.Info("TEXTLINE TRIGGER FIRED", "id", trigger.GetID(), "pattern", trigger.GetValue(), "line", line)
-			if err := trigger.Execute(m.vm); err != nil {
-				return false, err
-			}
-			matched = true
-
-			// Handle lifecycle
-			if trigger.GetLifeCycle() > 0 {
-				if lifecycleTrigger, ok := trigger.(*types.TextLineTrigger); ok {
-					lifecycleTrigger.LifeCycle--
-					if lifecycleTrigger.LifeCycle <= 0 {
-						m.RemoveTrigger(trigger.GetID())
-					}
-				}
-			}
-		} else {
-			log.Debug("TEXTLINE TRIGGER NO MATCH", "id", trigger.GetID(), "pattern", trigger.GetValue(), "line", line)
-		}
-	}
-
-	return matched, nil
+	return m.fireFirst(types.TriggerTextLine, line)
 }
 
-// ProcessTextOut processes outgoing text against text out triggers
-func (m *Manager) ProcessTextOut(text string) error {
-	m.mutex.RLock()
-	triggers := make([]types.TriggerInterface, 0)
-	for _, trigger := range m.triggers {
-		if trigger.GetType() == types.TriggerTextOut && trigger.IsActive() {
-			triggers = append(triggers, trigger)
-		}
-	}
-	m.mutex.RUnlock()
-
-	for _, trigger := range triggers {
-		if trigger.Matches(text) {
-			if err := trigger.Execute(m.vm); err != nil {
-				return err
-			}
-
-			// Handle lifecycle
-			if trigger.GetLifeCycle() > 0 {
-				if lifecycleTrigger, ok := trigger.(*types.TextOutTrigger); ok {
-					lifecycleTrigger.LifeCycle--
-					if lifecycleTrigger.LifeCycle <= 0 {
-						m.RemoveTrigger(trigger.GetID())
-					}
-				}
-			}
-		}
-	}
-
-	return nil
+// ProcessTextOut fires the first matching text out trigger
+func (m *Manager) ProcessTextOut(text string) (bool, error) {
+	return m.fireFirst(types.TriggerTextOut, text)
 }
 
-// ProcessEvent processes system events against event triggers
+// ProcessEvent fires the first matching event trigger
 func (m *Manager) ProcessEvent(eventName string) error {
-	m.mutex.RLock()
-	triggers := make([]types.TriggerInterface, 0)
-	for _, trigger := range m.triggers {
-		if trigger.GetType() == types.TriggerEvent && trigger.IsActive() {
-			triggers = append(triggers, trigger)
-		}
-	}
-	m.mutex.RUnlock()
-
-	for _, trigger := range triggers {
-		if trigger.Matches(eventName) {
-			if err := trigger.Execute(m.vm); err != nil {
-				return err
-			}
-
-			// Handle lifecycle
-			if trigger.GetLifeCycle() > 0 {
-				if lifecycleTrigger, ok := trigger.(*types.EventTrigger); ok {
-					lifecycleTrigger.LifeCycle--
-					if lifecycleTrigger.LifeCycle <= 0 {
-						m.RemoveTrigger(trigger.GetID())
-					}
-				}
-			}
-		}
-	}
-
-	return nil
+	_, err := m.fireFirst(types.TriggerEvent, eventName)
+	return err
 }
 
-// ProcessDelayTriggers processes delay triggers
+// ProcessDelayTriggers fires delay triggers whose time has elapsed
 func (m *Manager) ProcessDelayTriggers() error {
-	m.mutex.RLock()
-	triggers := make([]types.TriggerInterface, 0)
-	for _, trigger := range m.triggers {
-		if trigger.GetType() == types.TriggerDelay && trigger.IsActive() {
-			triggers = append(triggers, trigger)
-		}
-	}
-	m.mutex.RUnlock()
-
-	for _, trigger := range triggers {
+	for _, trigger := range m.ordered(types.TriggerDelay) {
 		if trigger.Matches("") { // Delay triggers don't need input text
+			// Delay triggers are one-shot
+			m.RemoveTrigger(trigger.GetID())
 			if err := trigger.Execute(m.vm); err != nil {
 				return err
 			}
-
-			// Delay triggers are one-shot by default
-			m.RemoveTrigger(trigger.GetID())
 		}
 	}
-
 	return nil
 }
 
@@ -259,7 +186,7 @@ func (m *Manager) SetTextTrigger(pattern, response, label string) (string, error
 			Value:     pattern,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 	}
 
@@ -278,7 +205,7 @@ func (m *Manager) SetTextLineTrigger(pattern, response, label string) (string, e
 			Value:     pattern,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 	}
 
@@ -297,7 +224,7 @@ func (m *Manager) SetTextOutTrigger(pattern, response, label string) (string, er
 			Value:     pattern,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 	}
 
@@ -342,7 +269,7 @@ func (m *Manager) SetEventTrigger(eventName, response, label string) (string, er
 			Value:     eventName,
 			Response:  response,
 			Active:    true,
-			LifeCycle: -1, // Permanent by default
+			LifeCycle: 1, // One-shot, like TWX CreateTrigger
 		},
 		EventName: eventName,
 	}
