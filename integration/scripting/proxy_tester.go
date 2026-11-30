@@ -317,11 +317,11 @@ func Execute(t *testing.T, serverScript, clientScript string, connectOpts *api.C
 	}
 	address := fmt.Sprintf("localhost:%d", port)
 	
-	var proxyInstance api.ProxyAPI
-	
-	// Call factory.Connect in goroutine like real app would
+	// Call factory.Connect in goroutine like real app would; hand the
+	// instance back over a channel so the read is synchronized
+	proxyCh := make(chan api.ProxyAPI, 1)
 	go func() {
-		proxyInstance = factory.Connect(address, trackingTuiAPI, connectOpts)
+		proxyCh <- factory.Connect(address, trackingTuiAPI, connectOpts)
 	}()
 
 	// Wait for connection callback (factory will call OnConnectionStatusChanged)
@@ -330,6 +330,16 @@ func Execute(t *testing.T, serverScript, clientScript string, connectOpts *api.C
 		// Connection successful via callback
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Timeout waiting for proxy connection")
+	}
+
+	var proxyInstance api.ProxyAPI
+	select {
+	case proxyInstance = <-proxyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Timeout waiting for proxy instance")
+	}
+	if proxyInstance == nil {
+		t.Fatalf("Proxy connection failed")
 	}
 
 	// Set the input sender for client expect engine - this simulates user typing
