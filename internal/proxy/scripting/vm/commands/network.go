@@ -91,7 +91,7 @@ func cmdConnect(vm types.VMInterface, params []*types.CommandParam) error {
 	}
 
 	// Establish new connection with timeout
-	address := fmt.Sprintf("%s:%s", host, port)
+	address := net.JoinHostPort(host, port)
 	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
 		return vm.Error(fmt.Sprintf("Failed to connect to %s: %v", address, err))

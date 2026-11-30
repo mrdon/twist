@@ -105,13 +105,51 @@ func (ip *IncludeProcessor) processIncludeNode(node *parser.ASTNode) ([]*parser.
 
 // resolveFilePath resolves the include file path
 func (ip *IncludeProcessor) resolveFilePath(filename string) string {
-	// If filename is absolute, use it as-is
-	if filepath.IsAbs(filename) {
-		return filename
+	// TWX scripts are written for Windows: "include\haggle" means
+	// include/haggle.ts, matched case-insensitively.
+	filename = strings.ReplaceAll(filename, "\\", "/")
+	if filepath.Ext(filename) == "" {
+		filename += ".ts"
 	}
 
-	// Otherwise, resolve relative to base path
-	return filepath.Join(ip.basePath, filename)
+	path := filename
+	if !filepath.IsAbs(filename) {
+		path = filepath.Join(ip.basePath, filename)
+	}
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	if resolved, ok := resolveCaseInsensitive(path); ok {
+		return resolved
+	}
+	return path
+}
+
+// resolveCaseInsensitive finds an existing path matching each component
+// case-insensitively
+func resolveCaseInsensitive(path string) (string, bool) {
+	dir, base := filepath.Split(filepath.Clean(path))
+	dir = filepath.Clean(dir)
+	if _, err := os.Stat(dir); err != nil {
+		if dir == path || dir == "." || dir == string(filepath.Separator) {
+			return "", false
+		}
+		resolvedDir, ok := resolveCaseInsensitive(dir)
+		if !ok {
+			return "", false
+		}
+		dir = resolvedDir
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), base) {
+			return filepath.Join(dir, e.Name()), true
+		}
+	}
+	return "", false
 }
 
 // loadAndParseFile loads and parses a script file
