@@ -11,12 +11,15 @@ package bbsterm
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/term"
 	"golang.org/x/text/encoding/charmap"
@@ -113,8 +116,14 @@ func (f *Filter) Write(in []byte) []byte {
 				out.WriteString("\x1b8")
 				f.state = 0
 			default:
-				f.state = 0
+				if b >= 0x20 && b <= 0x2f {
+					f.state = 3 // e.g. ESC ( B: swallow the final byte too
+				} else {
+					f.state = 0
+				}
 			}
+		case 3:
+			f.state = 0
 		case 2:
 			if b >= 0x40 && b <= 0x7e {
 				f.csi_(&out, b, string(f.csi))
@@ -154,12 +163,25 @@ func (f *Filter) csi_(out *bytes.Buffer, cmd byte, raw string) {
 		f.sgr(ps)
 		out.WriteString(f.sgrString())
 		return
+	// Cursor moves are re-emitted with clamped values: BBS output often uses
+	// ESC[255C to mean "right edge", which would overshoot a wide terminal.
 	case 'H', 'f':
 		f.col = clamp(arg(ps, 1, 1)-1, 0, cols-1)
-	case 'C':
-		f.col = clamp(f.col+arg(ps, 0, 1), 0, cols-1)
-	case 'D':
-		f.col = clamp(f.col-arg(ps, 0, 1), 0, cols-1)
+		fmt.Fprintf(out, "\x1b[%d;%dH", arg(ps, 0, 1), f.col+1)
+		return
+	case 'C', 'D':
+		n := arg(ps, 0, 1)
+		if cmd == 'D' {
+			n = -n
+		}
+		old := f.col
+		f.col = clamp(f.col+n, 0, cols-1)
+		if d := f.col - old; d > 0 {
+			fmt.Fprintf(out, "\x1b[%dC", d)
+		} else if d < 0 {
+			fmt.Fprintf(out, "\x1b[%dD", -d)
+		}
+		return
 	case 'J':
 		if arg(ps, 0, 0) == 2 { // ANSI.SYS also homes the cursor
 			f.col = 0
@@ -252,6 +274,8 @@ type telnet struct {
 	state int // 0 data, 1 IAC, 2 option verb, 3 SB, 4 SB+IAC
 	verb  byte
 	sbBuf []byte
+	him   [256]bool // options the server has enabled
+	us    [256]bool // options we have enabled
 }
 
 func (t *telnet) send(b ...byte) { t.w.Write(b) }
@@ -301,23 +325,37 @@ func (t *telnet) filter(in []byte) []byte {
 	return out
 }
 
+// negotiate answers option requests, replying only when an option's state
+// changes so a server that repeats itself can't start a negotiation loop.
 func (t *telnet) negotiate(verb, opt byte) {
 	switch verb {
 	case will:
-		switch opt {
-		case optEcho, optSGA, optBinary:
+		switch {
+		case opt != optEcho && opt != optSGA && opt != optBinary:
+			t.send(iac, dont, opt)
+		case !t.him[opt]:
+			t.him[opt] = true
 			t.send(iac, do, opt)
-		default:
+		}
+	case wont:
+		if t.him[opt] {
+			t.him[opt] = false
 			t.send(iac, dont, opt)
 		}
 	case do:
-		switch opt {
-		case optBinary, optSGA, optTType:
+		switch {
+		case opt != optBinary && opt != optSGA && opt != optTType && opt != optNAWS:
+			t.send(iac, wont, opt)
+		case !t.us[opt]:
+			t.us[opt] = true
 			t.send(iac, will, opt)
-		case optNAWS:
-			t.send(iac, will, opt)
-			t.send(iac, sb, optNAWS, 0, cols, 0, 25, iac, se)
-		default:
+			if opt == optNAWS {
+				t.send(iac, sb, optNAWS, 0, cols, 0, 25, iac, se)
+			}
+		}
+	case dont:
+		if t.us[opt] {
+			t.us[opt] = false
 			t.send(iac, wont, opt)
 		}
 	}
@@ -381,42 +419,75 @@ func Run(addr string) error {
 	tn := &telnet{w: conn}
 	os.Stdout.Write(f.Init())
 
-	done := make(chan string, 2)
+	// Every exit path goes through done so Run returns and the deferred
+	// terminal restore runs. A nil error with a message is a clean exit.
+	type result struct {
+		msg string
+		err error
+	}
+	done := make(chan result, 4)
+	guard := func() {
+		if r := recover(); r != nil {
+			done <- result{err: fmt.Errorf("internal error: %v", r)}
+		}
+	}
+
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT)
+	defer signal.Stop(sigs)
 	go func() {
+		if s, ok := <-sigs; ok {
+			done <- result{msg: "received " + s.String()}
+		}
+	}()
+
+	go func() {
+		defer guard()
 		buf := make([]byte, 4096)
 		for {
 			n, err := conn.Read(buf)
 			if n > 0 {
 				os.Stdout.Write(f.Write(tn.filter(buf[:n])))
 			}
-			if err != nil {
-				done <- "connection closed"
+			if errors.Is(err, io.EOF) {
+				done <- result{msg: "connection closed"}
+				return
+			} else if err != nil {
+				done <- result{err: fmt.Errorf("read: %w", err)}
 				return
 			}
 		}
 	}()
+	// The stdin reader may stay blocked after Run returns; it dies with the
+	// process, which is fine because Run is only called once.
 	go func() {
+		defer guard()
 		buf := make([]byte, 256)
 		for {
 			n, err := os.Stdin.Read(buf)
 			if err != nil {
-				done <- ""
+				done <- result{}
 				return
 			}
-			in := buf[:n]
+			in, quit := buf[:n], false
 			if i := bytes.IndexByte(in, 0x1d); i >= 0 { // Ctrl-]
-				conn.Write(keyBytes(in[:i]))
-				done <- ""
+				in, quit = in[:i], true
+			}
+			if _, err := conn.Write(keyBytes(in)); err != nil {
+				done <- result{err: fmt.Errorf("write: %w", err)}
 				return
 			}
-			conn.Write(keyBytes(in))
+			if quit {
+				done <- result{}
+				return
+			}
 		}
 	}()
 
-	msg := <-done
+	res := <-done
 	os.Stdout.WriteString("\x1b[0m\r\n")
-	if msg != "" {
-		os.Stdout.WriteString(msg + "\r\n")
+	if res.msg != "" {
+		os.Stdout.WriteString(res.msg + "\r\n")
 	}
-	return nil
+	return res.err
 }
