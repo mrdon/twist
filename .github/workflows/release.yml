@@ -17,6 +17,7 @@ permissions:
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # for goreleaser
   GH_REPO: ${{ github.repository }}
 
 jobs:
