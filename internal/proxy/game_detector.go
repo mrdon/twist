@@ -929,13 +929,13 @@ func (l *GameDetector) loadGameDatabase() error {
 
 	if l.onDatabaseLoaded != nil {
 		log.Info("GameDetector: triggering onDatabaseLoaded callback", "db", db)
-		go func() {
-			if err := l.onDatabaseLoaded(db, scriptManager); err != nil {
-				log.Info("GameDetector: onDatabaseLoaded callback error", "error", err)
-			} else {
-				log.Info("GameDetector: onDatabaseLoaded callback completed successfully")
-			}
-		}()
+		// Synchronous on purpose: the previous database was closed above, so the
+		// proxy must switch to the new one before any more lines are parsed.
+		if err := l.onDatabaseLoaded(db, scriptManager); err != nil {
+			log.Info("GameDetector: onDatabaseLoaded callback error", "error", err)
+		} else {
+			log.Info("GameDetector: onDatabaseLoaded callback completed successfully")
+		}
 	} else {
 		log.Info("GameDetector: no onDatabaseLoaded callback set")
 	}
