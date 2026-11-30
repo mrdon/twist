@@ -39,6 +39,7 @@ Packaging sources live in `packaging/`:
   `repo-key.gpg`; the private half is the `FLATPAK_GPG_PRIVATE_KEY` secret, and
   the key ID is set in `release.yml`. Replacing the key breaks updates for
   existing installs, so keep it.
+  `setup-pages.sh` is the one-time GitHub setup (secret, Pages, deploy rules).
 
 Nothing is code-signed or notarized. macOS users clear the quarantine flag once,
 and Windows SmartScreen may ask for confirmation.
