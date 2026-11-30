@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/term"
@@ -39,21 +40,30 @@ var vga = [16][3]int{
 var ansiToVGA = [8]int{0, 4, 2, 6, 1, 5, 3, 7}
 
 type attrs struct {
-	fg, bg           int // ANSI indexes 0-7
-	bold, blink, rev bool
+	fg, bg                    int // ANSI indexes 0-7
+	bold, blink, rev, conceal bool
 }
 
 var defaultAttrs = attrs{fg: 7, bg: 0}
 
 // Filter converts a DOS ANSI-BBS byte stream into xterm-friendly UTF-8.
 type Filter struct {
-	state  int // 0 normal, 1 ESC, 2 CSI
+	state  filterState
 	csi    []byte
 	col    int
 	saved  int
 	cur    attrs
 	decode [256]string
 }
+
+type filterState int
+
+const (
+	stText    filterState = iota
+	stEsc                 // after ESC
+	stEscSkip             // after ESC + intermediate (e.g. "ESC ("): skip one byte
+	stCSI                 // after ESC [
+)
 
 func NewFilter() *Filter {
 	f := &Filter{cur: defaultAttrs}
@@ -63,9 +73,6 @@ func NewFilter() *Filter {
 	return f
 }
 
-// Init returns the escape sequence that sets the starting colors.
-func (f *Filter) Init() []byte { return []byte(f.sgrString()) }
-
 func clamp(v, lo, hi int) int {
 	return max(lo, min(v, hi))
 }
@@ -74,61 +81,39 @@ func (f *Filter) Write(in []byte) []byte {
 	var out bytes.Buffer
 	for _, b := range in {
 		switch f.state {
-		case 0:
+		case stText:
+			f.text(&out, b)
+		case stEsc:
+			f.state = stText
 			switch {
-			case b == 0x1b:
-				f.state = 1
-			case b == '\r':
-				f.col = 0
-				out.WriteByte(b)
-			case b == '\n', b == 0x07:
-				out.WriteByte(b)
-			case b == '\b':
-				f.col = max(0, f.col-1)
-				out.WriteByte(b)
-			case b == '\t':
-				f.col = min((f.col/8+1)*8, cols-1)
-				out.WriteByte(b)
-			case b == 0x0c:
-				f.col = 0
-				out.WriteString("\x1b[2J\x1b[H")
-			case b < 0x20 || b == 0x7f:
-				// other control codes aren't printed
-			default:
-				out.WriteString(f.decode[b])
-				f.col++
-				if f.col >= cols { // ANSI.SYS wraps immediately
-					f.col = 0
-					out.WriteString("\r\n")
-				}
-			}
-		case 1:
-			switch b {
-			case '[':
-				f.state = 2
+			case b == '[':
+				f.state = stCSI
 				f.csi = f.csi[:0]
-			case '7':
+			case b == 0x1b:
+				f.state = stEsc
+			case b == '7':
 				f.saved = f.col
-				out.WriteString("\x1b7")
-				f.state = 0
-			case '8':
+				out.WriteString("\x1b7" + f.sgrString())
+			case b == '8':
 				f.col = f.saved
-				out.WriteString("\x1b8")
-				f.state = 0
-			default:
-				if b >= 0x20 && b <= 0x2f {
-					f.state = 3 // e.g. ESC ( B: swallow the final byte too
-				} else {
-					f.state = 0
-				}
+				out.WriteString("\x1b8" + f.sgrString())
+			case b >= 0x20 && b <= 0x2f:
+				f.state = stEscSkip
 			}
-		case 3:
-			f.state = 0
-		case 2:
-			if b >= 0x40 && b <= 0x7e {
-				f.csi_(&out, b, string(f.csi))
-				f.state = 0
-			} else if len(f.csi) < 64 {
+		case stEscSkip:
+			f.state = stText
+		case stCSI:
+			switch {
+			case b >= 0x40 && b <= 0x7e:
+				f.state = stText
+				f.handleCSI(&out, b, string(f.csi))
+			case b == 0x1b: // a new escape interrupts this one
+				f.state = stEsc
+			case b == 0x18 || b == 0x1a: // CAN/SUB abort the sequence
+				f.state = stText
+			case b < 0x20: // other controls take effect mid-sequence
+				f.text(&out, b)
+			case len(f.csi) < 64:
 				f.csi = append(f.csi, b)
 			}
 		}
@@ -136,8 +121,51 @@ func (f *Filter) Write(in []byte) []byte {
 	return out.Bytes()
 }
 
+// text handles a byte outside any escape sequence.
+func (f *Filter) text(out *bytes.Buffer, b byte) {
+	switch {
+	case b == 0x1b:
+		f.state = stEsc
+	case b == '\r':
+		f.col = 0
+		out.WriteByte(b)
+	case b == '\n', b == 0x07:
+		out.WriteByte(b)
+	case b == '\b':
+		if f.col > 0 {
+			f.col--
+			out.WriteByte(b)
+		}
+	case b == '\t':
+		// Emit an explicit move: a real tab can go past column 80 on a
+		// wide terminal.
+		f.moveCol(out, min((f.col/8+1)*8, cols-1))
+	case b == 0x0c:
+		f.col = 0
+		out.WriteString("\x1b[2J\x1b[H")
+	case b < 0x20 || b == 0x7f:
+		// other control codes aren't printed
+	default:
+		out.WriteString(f.decode[b])
+		f.col++
+		if f.col >= cols { // ANSI.SYS wraps immediately
+			f.col = 0
+			out.WriteString("\r\n")
+		}
+	}
+}
+
+// moveCol moves the cursor horizontally to column to.
+func (f *Filter) moveCol(out *bytes.Buffer, to int) {
+	if d := to - f.col; d > 0 {
+		fmt.Fprintf(out, "\x1b[%dC", d)
+	} else if d < 0 {
+		fmt.Fprintf(out, "\x1b[%dD", -d)
+	}
+	f.col = to
+}
+
 func parseParams(p string) []int {
-	p = strings.TrimLeft(p, "?=<>")
 	if p == "" {
 		return nil
 	}
@@ -156,56 +184,51 @@ func arg(ps []int, i, def int) int {
 	return def
 }
 
-func (f *Filter) csi_(out *bytes.Buffer, cmd byte, raw string) {
+func (f *Filter) handleCSI(out *bytes.Buffer, cmd byte, raw string) {
+	if strings.ContainsAny(raw, "?=<>") {
+		return // private/mode sequences mean nothing to ANSI.SYS
+	}
 	ps := parseParams(raw)
 	switch cmd {
 	case 'm':
 		f.sgr(ps)
 		out.WriteString(f.sgrString())
-		return
 	// Cursor moves are re-emitted with clamped values: BBS output often uses
 	// ESC[255C to mean "right edge", which would overshoot a wide terminal.
 	case 'H', 'f':
 		f.col = clamp(arg(ps, 1, 1)-1, 0, cols-1)
 		fmt.Fprintf(out, "\x1b[%d;%dH", arg(ps, 0, 1), f.col+1)
-		return
-	case 'C', 'D':
-		n := arg(ps, 0, 1)
-		if cmd == 'D' {
-			n = -n
-		}
-		old := f.col
-		f.col = clamp(f.col+n, 0, cols-1)
-		if d := f.col - old; d > 0 {
-			fmt.Fprintf(out, "\x1b[%dC", d)
-		} else if d < 0 {
-			fmt.Fprintf(out, "\x1b[%dD", -d)
-		}
-		return
+	case 'C':
+		f.moveCol(out, clamp(f.col+arg(ps, 0, 1), 0, cols-1))
+	case 'D':
+		f.moveCol(out, clamp(f.col-arg(ps, 0, 1), 0, cols-1))
 	case 'J':
 		if arg(ps, 0, 0) == 2 { // ANSI.SYS also homes the cursor
 			f.col = 0
 			out.WriteString("\x1b[2J\x1b[H")
-			return
+		} else {
+			out.WriteString("\x1b[" + raw + "J")
 		}
+	// ANSI.SYS saves only the position, but xterm-style terminals also
+	// restore colors, so reassert the current colors after restoring.
 	case 's':
 		f.saved = f.col
+		out.WriteString("\x1b[s")
 	case 'u':
 		f.col = f.saved
+		out.WriteString("\x1b[u" + f.sgrString())
 	case 'A', 'B', 'K', 'n':
-		// pass through unchanged
-	default:
-		return // drop anything else (modes, etc.)
+		out.WriteString("\x1b[" + raw + string(cmd))
 	}
-	out.WriteString("\x1b[" + raw + string(cmd))
+	// anything else is dropped
 }
 
 func (f *Filter) sgr(ps []int) {
 	if len(ps) == 0 {
 		ps = []int{0}
 	}
-	for _, p := range ps {
-		switch {
+	for i := 0; i < len(ps); i++ {
+		switch p := ps[i]; {
 		case p == 0:
 			f.cur = defaultAttrs
 		case p == 1:
@@ -220,6 +243,10 @@ func (f *Filter) sgr(ps []int) {
 			f.cur.rev = true
 		case p == 27:
 			f.cur.rev = false
+		case p == 8:
+			f.cur.conceal = true
+		case p == 28:
+			f.cur.conceal = false
 		case p >= 30 && p <= 37:
 			f.cur.fg = p - 30
 		case p == 39:
@@ -230,6 +257,13 @@ func (f *Filter) sgr(ps []int) {
 			f.cur.bg = defaultAttrs.bg
 		case p >= 90 && p <= 97:
 			f.cur.fg, f.cur.bold = p-90, true
+		case p == 38 || p == 48:
+			// Extended color (not ANSI.SYS): skip its arguments.
+			if i+1 < len(ps) && ps[i+1] == 5 {
+				i += 2
+			} else if i+1 < len(ps) && ps[i+1] == 2 {
+				i += 4
+			}
 		}
 	}
 }
@@ -242,6 +276,9 @@ func (f *Filter) sgrString() string {
 	bg := ansiToVGA[f.cur.bg]
 	if f.cur.rev {
 		fg, bg = bg, fg
+	}
+	if f.cur.conceal {
+		fg = bg
 	}
 	s := "\x1b[0"
 	if f.cur.blink {
@@ -276,7 +313,12 @@ type telnet struct {
 	sbBuf []byte
 	him   [256]bool // options the server has enabled
 	us    [256]bool // options we have enabled
+
+	// binary mirrors us[optBinary] for the keyboard goroutine.
+	binary atomic.Bool
 }
+
+const maxSB = 256 // longest subnegotiation we'll buffer
 
 func (t *telnet) send(b ...byte) { t.w.Write(b) }
 
@@ -309,7 +351,7 @@ func (t *telnet) filter(in []byte) []byte {
 		case 3:
 			if b == iac {
 				t.state = 4
-			} else {
+			} else if len(t.sbBuf) < maxSB {
 				t.sbBuf = append(t.sbBuf, b)
 			}
 		case 4:
@@ -317,7 +359,9 @@ func (t *telnet) filter(in []byte) []byte {
 				t.subneg(t.sbBuf)
 				t.state = 0
 			} else {
-				t.sbBuf = append(t.sbBuf, b)
+				if len(t.sbBuf) < maxSB {
+					t.sbBuf = append(t.sbBuf, b)
+				}
 				t.state = 3
 			}
 		}
@@ -348,6 +392,7 @@ func (t *telnet) negotiate(verb, opt byte) {
 			t.send(iac, wont, opt)
 		case !t.us[opt]:
 			t.us[opt] = true
+			t.binary.Store(t.us[optBinary])
 			t.send(iac, will, opt)
 			if opt == optNAWS {
 				t.send(iac, sb, optNAWS, 0, cols, 0, 25, iac, se)
@@ -356,6 +401,7 @@ func (t *telnet) negotiate(verb, opt byte) {
 	case dont:
 		if t.us[opt] {
 			t.us[opt] = false
+			t.binary.Store(t.us[optBinary])
 			t.send(iac, wont, opt)
 		}
 	}
@@ -363,20 +409,22 @@ func (t *telnet) negotiate(verb, opt byte) {
 
 func (t *telnet) subneg(buf []byte) {
 	if len(buf) >= 2 && buf[0] == optTType && buf[1] == 1 { // SEND
-		msg := append([]byte{iac, sb, optTType, 0}, "ANSI"...)
-		t.w.Write(append(msg, iac, se))
+		t.send(append(append([]byte{iac, sb, optTType, 0}, "ANSI"...), iac, se)...)
 	}
 }
 
 // keyBytes maps local keyboard input to what a DOS-era server expects.
-func keyBytes(in []byte) []byte {
+// Outside binary mode, telnet requires a bare CR to be sent as CR NUL.
+func keyBytes(in []byte, binary bool) []byte {
 	out := make([]byte, 0, len(in))
 	for _, b := range in {
-		switch b {
-		case 0x7f:
+		switch {
+		case b == 0x7f:
 			out = append(out, '\b') // Backspace
-		case iac:
+		case b == iac:
 			out = append(out, iac, iac)
+		case b == '\r' && !binary:
+			out = append(out, '\r', 0)
 		default:
 			out = append(out, b)
 		}
@@ -390,7 +438,10 @@ const DefaultPort = "23"
 // WithDefaultPort adds DefaultPort to addr if it doesn't specify a port.
 // Accepts "host", "host:port", "1.2.3.4", "::1", and "[::1]:port".
 func WithDefaultPort(addr string) string {
-	if _, _, err := net.SplitHostPort(addr); err == nil {
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if port == "" { // "host:"
+			return net.JoinHostPort(host, DefaultPort)
+		}
 		return addr
 	}
 	return net.JoinHostPort(strings.Trim(addr, "[]"), DefaultPort)
@@ -417,7 +468,7 @@ func Run(addr string) error {
 
 	f := NewFilter()
 	tn := &telnet{w: conn}
-	os.Stdout.Write(f.Init())
+	os.Stdout.WriteString(f.sgrString())
 
 	// Every exit path goes through done so Run returns and the deferred
 	// terminal restore runs. A nil error with a message is a clean exit.
@@ -437,7 +488,7 @@ func Run(addr string) error {
 	defer signal.Stop(sigs)
 	go func() {
 		if s, ok := <-sigs; ok {
-			done <- result{msg: "received " + s.String()}
+			done <- result{err: fmt.Errorf("interrupted by %s", s)}
 		}
 	}()
 
@@ -460,20 +511,25 @@ func Run(addr string) error {
 	}()
 	// The stdin reader may stay blocked after Run returns; it dies with the
 	// process, which is fine because Run is only called once.
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 	go func() {
 		defer guard()
 		buf := make([]byte, 256)
 		for {
 			n, err := os.Stdin.Read(buf)
 			if err != nil {
-				done <- result{}
+				if interactive {
+					done <- result{}
+				}
+				// Piped input ran out: keep showing output until the
+				// server closes.
 				return
 			}
 			in, quit := buf[:n], false
 			if i := bytes.IndexByte(in, 0x1d); i >= 0 { // Ctrl-]
 				in, quit = in[:i], true
 			}
-			if _, err := conn.Write(keyBytes(in)); err != nil {
+			if _, err := conn.Write(keyBytes(in, tn.binary.Load())); err != nil {
 				done <- result{err: fmt.Errorf("write: %w", err)}
 				return
 			}

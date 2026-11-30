@@ -1,6 +1,7 @@
 package bbsterm
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -114,7 +115,7 @@ func TestTwoByteEscapesAreSwallowed(t *testing.T) {
 }
 
 func TestKeyBytes(t *testing.T) {
-	got := keyBytes([]byte{'a', 0x7f, iac, '\r'})
+	got := keyBytes([]byte{'a', 0x7f, iac, '\r'}, true)
 	want := []byte{'a', '\b', iac, iac, '\r'}
 	if string(got) != string(want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -146,5 +147,88 @@ func TestTerminalTypeReply(t *testing.T) {
 	want := append(append([]byte{iac, sb, optTType, 0}, "ANSI"...), iac, se)
 	if string(sent) != string(want) {
 		t.Fatalf("sent %v, want %v", sent, want)
+	}
+}
+
+func TestFilterReviewCases(t *testing.T) {
+	green := NewFilter()
+	green.Write([]byte("\x1b[32m"))
+	greenSGR := green.sgrString()
+
+	cases := []struct {
+		name, in, want string
+	}{
+		{"restore reasserts colors", "\x1b[32m\x1b[u", greenSGR + "\x1b[u" + greenSGR},
+		{"DECRC reasserts colors", "\x1b[32m\x1b8", greenSGR + "\x1b8" + greenSGR},
+		{"ESC interrupts CSI", "\x1b[1;3\x1b[0mX", NewFilter().sgrString() + "X"},
+		{"ESC ESC [ is one escape", "\x1b\x1b[0mX", NewFilter().sgrString() + "X"},
+		{"CAN aborts CSI", "\x1b[12\x18X", "X"},
+		// The CR takes effect immediately; the digits keep accumulating (as in
+		// xterm), so the params become "131", which is ignored.
+		{"CR inside CSI still applies", "ab\x1b[1\r31mX", "ab\r" + NewFilter().sgrString() + "X"},
+		{"tab becomes cursor move", "ab\tc", "ab\x1b[6Cc"},
+		{"tab near edge stops at col 80", strings.Repeat("x", 75) + "\t", strings.Repeat("x", 75) + "\x1b[4C"},
+		{"private modes dropped", "\x1b[?25lX\x1b[=7hY", "XY"},
+		{"backspace at col 0 dropped", "\b", ""},
+	}
+	for _, c := range cases {
+		if got := string(NewFilter().Write([]byte(c.in))); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestExtendedColorArgsSkipped(t *testing.T) {
+	for _, in := range []string{"\x1b[38;5;196m", "\x1b[38;2;1;2;3m", "\x1b[48;5;1m"} {
+		f := NewFilter()
+		f.Write([]byte(in))
+		if f.cur != defaultAttrs {
+			t.Errorf("%q changed attrs to %+v", in, f.cur)
+		}
+	}
+	f := NewFilter()
+	f.Write([]byte("\x1b[38;5;196;31m"))
+	if f.cur.fg != 1 || f.cur.blink {
+		t.Errorf("params after extended color: %+v", f.cur)
+	}
+}
+
+func TestConceal(t *testing.T) {
+	f := NewFilter()
+	got := string(f.Write([]byte("\x1b[8m")))
+	if !strings.Contains(got, "38;2;0;0;0;48;2;0;0;0m") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestKeyBytesCRNulOutsideBinary(t *testing.T) {
+	if got := keyBytes([]byte("x\r"), false); string(got) != "x\r\x00" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestBinaryFlagTracksNegotiation(t *testing.T) {
+	tn := &telnet{w: io.Discard}
+	tn.filter([]byte{iac, do, optBinary})
+	if !tn.binary.Load() {
+		t.Fatal("binary not set after DO BINARY")
+	}
+	tn.filter([]byte{iac, dont, optBinary})
+	if tn.binary.Load() {
+		t.Fatal("binary still set after DONT BINARY")
+	}
+}
+
+func TestSubnegotiationIsCapped(t *testing.T) {
+	tn := &telnet{w: io.Discard}
+	tn.filter(append([]byte{iac, sb}, make([]byte, 10000)...))
+	if len(tn.sbBuf) > maxSB {
+		t.Fatalf("sbBuf grew to %d", len(tn.sbBuf))
+	}
+}
+
+func TestEmptyPortGetsDefault(t *testing.T) {
+	if got := WithDefaultPort("example.com:"); got != "example.com:23" {
+		t.Fatalf("got %q", got)
 	}
 }
