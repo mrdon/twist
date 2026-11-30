@@ -222,7 +222,7 @@ func (ta *TwistApp) setupUILayout() {
 		// Left panel: 20 chars, Terminal: fixed 80 chars, Right panel: remaining space
 		ta.mainGrid = tview.NewGrid().
 			SetRows(1, 0, 1).
-			SetColumns(30, 80, 0).
+			SetColumns(30, terminalColumnWidth, 0).
 			SetBorders(false)
 
 		ta.mainGrid.SetBackgroundColor(defaultColors.Background)
@@ -273,6 +273,10 @@ func (ta *TwistApp) hidePanels() {
 	ta.animatePanels(false)
 }
 
+// terminalColumnWidth is the grid width for the terminal: 80 columns of
+// content plus the terminal view's 1-column padding on each side.
+const terminalColumnWidth = 82
+
 // animatePanels performs smooth panel show/hide animation
 func (ta *TwistApp) animatePanels(show bool) {
 	ta.animating = true
@@ -302,7 +306,7 @@ func (ta *TwistApp) animatePanels(show bool) {
 
 			// Calculate panel widths based on progress
 			leftPanelWidth := int(30.0 * progress)
-			terminalWidth := 80
+			terminalWidth := terminalColumnWidth
 			// Right panel uses remaining space (0 means use remaining space in tview grid)
 
 			// Ensure minimum widths

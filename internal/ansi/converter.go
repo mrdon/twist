@@ -67,10 +67,15 @@ func (c *ColorConverter) ConvertColorParams(params string) (fgHex, bgHex string,
 
 	// Process parameters sequentially
 	parts := strings.Split(params, ";")
-	for _, part := range parts {
-		code, err := strconv.Atoi(part)
-		if err != nil {
-			continue // Skip non-numeric
+	for i := 0; i < len(parts); i++ {
+		part := parts[i]
+		code := 0 // An empty parameter means 0 (reset)
+		if part != "" {
+			var err error
+			code, err = strconv.Atoi(part)
+			if err != nil {
+				continue // Skip non-numeric
+			}
 		}
 
 		switch {
@@ -91,8 +96,27 @@ func (c *ColorConverter) ConvertColorParams(params string) (fgHex, bgHex string,
 		case code == 7: // Reverse
 			reverse = true
 
+		case code == 22: // Normal intensity
+			bold = false
+
+		case code == 24: // Underline off
+			underline = false
+
 		case code == 25: // Blink off
 			blink = false
+
+		case code == 27: // Reverse off
+			reverse = false
+
+		case code == 38 || code == 48: // Extended color: skip its arguments
+			if i+1 < len(parts) {
+				switch parts[i+1] {
+				case "5":
+					i += 2
+				case "2":
+					i += 4
+				}
+			}
 
 		case code >= 30 && code <= 37: // Standard foreground colors
 			colorIndex := code - 30
