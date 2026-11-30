@@ -105,3 +105,42 @@ pause
 		t.Errorf("empty-pattern textline trigger should match any line; output: %q", result.ClientOutput)
 	}
 }
+
+// A trigger that fires while the script is in waitfor must run its handler
+// and leave the waitfor pending (TWX keeps FWaitForActive across a trigger
+// jump); the script used to hang forever. As in TWX, the jump moves the
+// script position, so when the waitfor text arrives execution resumes after
+// the handler's pause, not after the original waitfor.
+func TestTriggerDuringWaitForRunsAndWaitStillCompletes(t *testing.T) {
+	serverScript := `expect "ready"
+send "beta line*"
+send "gamma line*"
+send "done*"`
+	clientScript := `expect "beta line"
+expect "gamma line"
+expect "done"`
+	twxScript := `
+setTextLineTrigger "t" :hit "beta"
+send "ready*"
+waitfor "gamma"
+echo "AFTER_WAITFOR"
+halt
+:hit
+echo "HIT"
+pause
+echo "RESUMED"
+halt
+`
+	result := Execute(t, serverScript, clientScript, &api.ConnectOptions{ScriptName: twxScript})
+
+	out := result.ClientOutput
+	if !strings.Contains(out, "HIT") {
+		t.Errorf("trigger handler didn't run during waitfor; output: %q", out)
+	}
+	if !strings.Contains(out, "RESUMED") {
+		t.Errorf("pending waitfor didn't resume the script after the trigger; output: %q", out)
+	}
+	if strings.Contains(out, "AFTER_WAITFOR") {
+		t.Errorf("resumed at the original waitfor; TWX resumes after the handler's pause; output: %q", out)
+	}
+}

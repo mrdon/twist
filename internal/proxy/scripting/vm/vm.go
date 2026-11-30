@@ -223,6 +223,15 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 	savedPosition := vm.state.Position
 	savedRunning := vm.state.IsRunning()
 
+	// A pending waitfor survives a trigger jump (TWX keeps FWaitForActive):
+	// lift it so the handler can run, and re-arm it afterwards unless the
+	// handler set its own waitfor.
+	savedWaitText := ""
+	if vm.state.IsWaiting() {
+		savedWaitText = vm.state.WaitText
+		vm.state.ClearWait()
+	}
+
 	// Jump to the label immediately (no delayed jump)
 	newPos := vm.execution.FindLabel(label)
 
@@ -274,6 +283,21 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 			log.Info("VM.GotoAndExecuteSync: trigger handler paused or waiting for input", "script", scriptName)
 			break
 		}
+	}
+
+	// Re-arm the waitfor that was pending when the trigger fired. The script
+	// resumes from wherever the handler paused once the text arrives.
+	if savedWaitText != "" && !vm.state.IsWaiting() && !vm.state.IsHalted() {
+		if vm.state.IsPaused() {
+			// PAUSE leaves the position on itself; resume after it
+			vm.state.Position++
+		} else if vm.state.IsRunning() && !vm.waitingForInput {
+			// Handler ended via RETURN: go back to just after the waitfor
+			vm.state.Position = savedPosition
+		}
+		vm.state.SetWaiting(savedWaitText)
+		log.Info("VM.GotoAndExecuteSync: re-armed pending waitfor", "script", scriptName, "waitText", savedWaitText)
+		return nil
 	}
 
 	// Restore execution state after trigger handler completes
@@ -523,6 +547,9 @@ func (vm *VirtualMachine) ProcessIncomingText(text string) error {
 	if vm.state.IsWaiting() && vm.state.WaitText != "" && strings.Contains(text, vm.state.WaitText) {
 		vm.triggersInactive = true
 		vm.state.ClearWait()
+		// The wait may have been re-armed after a trigger handler paused the
+		// script; matching it resumes execution either way.
+		vm.state.SetRunning()
 		// Resume execution - the position was already advanced by ExecuteStep
 		return vm.Execute()
 	}
