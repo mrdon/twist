@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 	"twist/internal/api"
 	"twist/internal/proxy"
 )
 
-// Connect creates a new proxy instance and returns a connected ProxyAPI
+// Connect creates a new proxy instance and returns a connected ProxyAPI.
+// On dial failure it reports via tuiAPI.OnConnectionError and returns nil.
 func Connect(address string, tuiAPI api.TuiAPI, options ...*api.ConnectOptions) api.ProxyAPI {
 	// Validate input parameters
 	if tuiAPI == nil {
@@ -32,11 +34,10 @@ func Connect(address string, tuiAPI api.TuiAPI, options ...*api.ConnectOptions) 
 	}
 
 	// Establish network connection (blocking)
-	conn, err := net.Dial("tcp", address)
+	conn, err := net.DialTimeout("tcp", address, 15*time.Second)
 	if err != nil {
-		// Connection failed - notify TUI and panic
 		tuiAPI.OnConnectionError(fmt.Errorf("failed to connect to %s: %w", address, err))
-		panic(fmt.Errorf("failed to connect to %s: %w", address, err))
+		return nil
 	}
 
 	// Create proxy with established connection

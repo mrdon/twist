@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"twist/internal/api"
 	"twist/internal/log"
@@ -98,6 +99,12 @@ func (c *LRUCache) Put(key string, data *CachedGraphData) {
 // GraphvizSectorMap manages the sector map visualization using graphviz and sixels
 type GraphvizSectorMap struct {
 	*tview.Box
+
+	// mu guards proxyAPI, currentSector, sectorData, sectorLevels, graphCache
+	// and currentHashKey. Graph generation runs on a background goroutine and
+	// touches all of them; unguarded, this was a fatal concurrent map write.
+	mu sync.Mutex
+
 	proxyAPI      api.ProxyAPI
 	currentSector int
 	sectorData    map[int]api.SectorInfo
@@ -151,6 +158,8 @@ func NewGraphvizSectorMap(sixelLayer *SixelLayer, app *tview.Application) *Graph
 
 // SetProxyAPI sets the API reference for accessing game data
 func (gsm *GraphvizSectorMap) SetProxyAPI(proxyAPI api.ProxyAPI) {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
 	gsm.proxyAPI = proxyAPI
 	gsm.needsRedraw = true
 	// LRU cache will handle eviction automatically
@@ -158,6 +167,13 @@ func (gsm *GraphvizSectorMap) SetProxyAPI(proxyAPI api.ProxyAPI) {
 
 // Draw renders the graphviz sector map using the proven sixel technique
 func (gsm *GraphvizSectorMap) Draw(screen tcell.Screen) {
+	// Never block the UI thread on a background generation; skip this frame's
+	// map update instead and draw again when generation completes.
+	if !gsm.mu.TryLock() {
+		return
+	}
+	defer gsm.mu.Unlock()
+
 	// Don't draw if ProxyAPI is nil (disconnected state)
 	if gsm.proxyAPI == nil {
 		return
@@ -186,30 +202,17 @@ func (gsm *GraphvizSectorMap) Draw(screen tcell.Screen) {
 
 			// Move expensive generation to background goroutine
 			go func() {
-				// Generate new graphviz image
-				g, err := gsm.buildSectorGraph()
-				if err == nil {
-					_, err := gsm.generateGraphvizImage(g, width, height)
+				err := gsm.generateLocked(width, height)
+				gsm.app.QueueUpdateDraw(func() {
 					if err == nil {
-						// Update UI on main thread
-						gsm.app.QueueUpdateDraw(func() {
-							// Image data is now cached in LRU cache, cachedImage/cachedSixel set by generateGraphvizImage
-							gsm.needsRedraw = false
-							gsm.pendingRedraw = false
-							gsm.isGenerating = false // Mark generation complete
-						})
+						// Image data is now cached in the LRU cache
+						gsm.needsRedraw = false
+						gsm.pendingRedraw = false
 					} else {
-						log.Info("GraphvizSectorMap.AsyncGen: Error generating image", "error", err)
-						gsm.app.QueueUpdateDraw(func() {
-							gsm.isGenerating = false
-						})
+						log.Info("GraphvizSectorMap.AsyncGen: Error generating map", "error", err)
 					}
-				} else {
-					log.Info("GraphvizSectorMap.AsyncGen: Error building graph", "error", err)
-					gsm.app.QueueUpdateDraw(func() {
-						gsm.isGenerating = false
-					})
-				}
+					gsm.isGenerating = false
+				})
 			}()
 		} else {
 			log.Info("GraphvizSectorMap.Draw: Cannot generate", "currentSector", gsm.currentSector, "has_proxyAPI", gsm.proxyAPI != nil, "has_app", gsm.app != nil)
@@ -228,6 +231,27 @@ func (gsm *GraphvizSectorMap) Draw(screen tcell.Screen) {
 	}
 
 	// debug.Info("GraphvizSectorMap.Draw: Draw complete")
+}
+
+// generateLocked builds the graph and renders the image while holding mu.
+// Runs on a background goroutine; panics are contained so the lock is
+// always released and generation can be retried.
+func (gsm *GraphvizSectorMap) generateLocked(width, height int) (err error) {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("PANIC in sector map generation", "function", "GraphvizSectorMap.generateLocked", "error", r)
+			err = fmt.Errorf("sector map generation panic: %v", r)
+		}
+	}()
+
+	g, err := gsm.buildSectorGraph()
+	if err != nil {
+		return err
+	}
+	_, err = gsm.generateGraphvizImage(g, width, height)
+	return err
 }
 
 // registerSixelRegion registers this component's sixel region with the layer
@@ -346,6 +370,9 @@ func (gsm *GraphvizSectorMap) drawStatusText(screen tcell.Screen, x, y, width, h
 
 // UpdateCurrentSector updates the map with the current sector
 func (gsm *GraphvizSectorMap) UpdateCurrentSector(sectorNumber int) {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
+
 	if gsm.currentSector != sectorNumber {
 		gsm.currentSector = sectorNumber
 		gsm.needsRedraw = true
@@ -361,6 +388,9 @@ func (gsm *GraphvizSectorMap) UpdateCurrentSector(sectorNumber int) {
 
 // UpdateCurrentSectorWithInfo updates the map with full sector information
 func (gsm *GraphvizSectorMap) UpdateCurrentSectorWithInfo(sectorInfo api.SectorInfo) {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
+
 	oldSector := gsm.currentSector
 
 	// Always update the sector data first
@@ -387,6 +417,9 @@ func (gsm *GraphvizSectorMap) UpdateCurrentSectorWithInfo(sectorInfo api.SectorI
 
 // UpdateSectorData updates sector data without changing the current sector focus
 func (gsm *GraphvizSectorMap) UpdateSectorData(sectorInfo api.SectorInfo) {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
+
 	// Update the sector data in our cache
 	gsm.sectorData[sectorInfo.Number] = sectorInfo
 
@@ -439,11 +472,18 @@ func (gsm *GraphvizSectorMap) scheduleRedrawWithDebounce(sectorNumber int, sourc
 	gsm.pendingRedraw = true
 
 	// Set up new timer
+	// The timer fires on its own goroutine: hop to the UI thread (where these
+	// flags are read) and request a draw so the update actually shows.
 	gsm.debounceTimer = time.AfterFunc(gsm.debounceDelay, func() {
-		if gsm.pendingRedraw {
-			gsm.needsRedraw = true
-			gsm.pendingRedraw = false
+		if gsm.app == nil {
+			return
 		}
+		gsm.app.QueueUpdateDraw(func() {
+			if gsm.pendingRedraw {
+				gsm.needsRedraw = true
+				gsm.pendingRedraw = false
+			}
+		})
 	})
 }
 
@@ -456,6 +496,8 @@ func (gsm *GraphvizSectorMap) isSectorInDisplayRange(sectorNumber int) bool {
 
 // LoadRealMapData loads real sector data from the API
 func (gsm *GraphvizSectorMap) LoadRealMapData() {
+	gsm.mu.Lock()
+	defer gsm.mu.Unlock()
 	if gsm.proxyAPI == nil {
 		return
 	}
