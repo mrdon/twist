@@ -9,6 +9,10 @@ and 80-column wrapping. A plain `telnet` in a modern Linux terminal mangles it. 
 rewrites that output on the fly so it renders the way it was meant to, while keeping
 your terminal's own scrollback, selection, and font.
 
+<img src="docs/twist-menu.png" alt="A TWGS game-selection menu with CP437 ANSI art, rendered by twist in a normal terminal" width="800">
+
+<img src="docs/twist-demo.gif" alt="Logging into a TW2002 game with twist and warping between sectors" width="800">
+
 ## Install
 
 Download from the [latest release](https://github.com/mrdon/twist/releases/latest):
@@ -63,6 +67,8 @@ make help                      # list all targets
 ```bash
 twist --tui [script.ts]
 ```
+
+<img src="docs/2025-08-18_00-19.png" alt="The experimental full-screen TUI" width="800">
 
 Twist also contains an experimental full-screen TUI with an embedded TWX-style proxy,
 game-data capture into SQLite, a sector map, and a TWX script engine. **It is not
