@@ -9,9 +9,7 @@ and 80-column wrapping. A plain `telnet` in a modern Linux terminal mangles it. 
 rewrites that output on the fly so it renders the way it was meant to, while keeping
 your terminal's own scrollback, selection, and font.
 
-<img src="docs/twist-menu.png" alt="A TWGS game-selection menu with CP437 ANSI art, rendered by twist in a normal terminal" width="800">
-
-<img src="docs/twist-demo.gif" alt="Logging into a TW2002 game with twist and warping between sectors" width="800">
+<img src="docs/twist-demo.gif" alt="twist connecting to a TWGS server: the BBS menu art, then the Trade Wars 2002 logo" width="800">
 
 ## Install
 

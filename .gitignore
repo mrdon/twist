@@ -26,3 +26,6 @@ packaging/flatpak/twist
 .flatpak-builder/
 packaging/flatpak/.flatpak-build/
 site/
+
+# Local build/demo workspace
+build/
