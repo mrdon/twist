@@ -1,88 +1,80 @@
-# Twist - Trade Wars 2002 TUI
+# Twist - Trade Wars 2002 terminal client
 
-A modern text UI (TUI) client helper for Trade Wars 2002, featuring real-time game info, TWX-compatible 
-scripting, and an interactive terminal interface.
+A simple Trade Wars 2002 client that runs inside the terminal you already use. Play
+directly against a game server, or point it at [TWX Proxy](https://github.com/TW2002/twxp)
+and let TWX handle your scripts.
 
-<img src="docs/2025-08-18_00-19.png" alt="Twist Interface" width="800">
+Classic TW2002 output is DOS-era ANSI: CP437 box-drawing characters, ANSI.SYS colors,
+and 80-column wrapping. A plain `telnet` in a modern Linux terminal mangles it. Twist
+rewrites that output on the fly so it renders the way it was meant to, while keeping
+your terminal's own scrollback, selection, and font.
 
-## Status
-
-**⚠️ Early Alpha - Not for Production Use**
-
-- **Limited testing**: Only tested on Linux with modern terminals like Konsole
-- **TWX compatibility incomplete**: See [@docs/twx-gaps.md](docs/twx-gaps.md) for detailed analysis
-
-## Features
-
-- **Real-time Game Parsing**: Automatically parses Trade Wars 2002 game data including sectors, traders, ships, and ports
-- **Interactive Terminal UI**: Clean terminal interface with sector maps, trader info, and game statistics
-- **Scripting Engine**: Supports custom TWX-based scripts for game automation
-- **Database Integration**: Stores game data with SQLite for persistence
-- **Sector Mapping**: Visual sector map with warp connections and hazard indicators
-- **Multi-game Support**: Works with various Trade Wars 2002 servers and game types
-
-## Quick Start
-
-### Prerequisites
-
-- Go 1.19 or later
-- Make (for build automation)
-
-### Building
+## Usage
 
 ```bash
-make build
+twist host[:port]     # port defaults to 23
 ```
 
-### Running Tests
+```bash
+twist localhost:2300           # through TWX Proxy (use whatever port it listens on)
+twist twgs.example.com         # straight to a game server on port 23
+```
+
+Press **Ctrl-]** to disconnect.
+
+**Terminal tips**
+- Use a truecolor terminal (Konsole, GNOME Terminal, kitty, Ghostty, etc.) at least 80 columns wide.
+- A VGA-style font such as *Px437 IBM VGA 8x16* from the
+  [Ultimate Oldschool PC Font Pack](https://int10h.org/oldschool-pc-fonts/) looks best,
+  but any font with box-drawing characters works.
+
+### What it handles
+
+- CP437 → UTF-8 (box drawing, blocks, and other DOS glyphs)
+- ANSI colors mapped to the exact VGA palette, with bold rendered as bright (so your
+  terminal theme can't recolor the game)
+- ANSI.SYS behaviors: clear screen homes the cursor, immediate wrap at column 80
+- Telnet negotiation (binary, echo, terminal type `ANSI`, 80x25 window size)
+
+## Building
+
+Requires Go 1.24+.
 
 ```bash
+make build                     # builds bin/twist
+make run ADDR=host[:port]      # build and connect
 make test
+make help                      # list all targets
 ```
 
-### Usage
+## Experimental: full-screen TUI and built-in proxy
 
 ```bash
-./twist [options]
+twist --tui [script.ts]
 ```
 
-## Development
+Twist also contains an experimental full-screen TUI with an embedded TWX-style proxy,
+game-data capture into SQLite, a sector map, and a TWX script engine. **It is not
+ready for real use and needs a lot more work.** Known gaps include:
 
-### Building and Testing
+- Roughly half of the TWX script command set is implemented, and several commands
+  are placeholders, so most real TWX scripts won't run correctly.
+- Game state isn't fully wired into scripts (e.g. the current sector), and event
+  triggers don't fire.
+- Many TUI menus are not implemented. The sector map requires Graphviz (`neato`).
 
-```bash
-# Build and run the application
-make run
+If you want scripting today, use TWX Proxy and connect to it with the default client
+above.
 
-# Run all tests
-make test
-```
+### tmux note (TUI only)
 
-## Based on TWX Proxy
+If the TUI jumps up and down inside tmux, run tmux with `TERM=xterm-256color`
+or add `set -g default-terminal "xterm-256color"` to `~/.tmux.conf`.
 
-This project is based on the [TWX Proxy](http://wiki.classictw.com/index.php/Application:TWX_Proxy), specifically the recent fork at https://github.com/TW2002/twxp. TWX Proxy is a well-established tool in the Trade Wars 2002 community that provides scripting and automation capabilities for the game.
+## Credits
 
-## FAQ
-
-### Q: The screen jumps up and down when running in tmux - how do I fix this?
-
-This is a compatibility issue between the TUI framework (tview) and tmux's terminal emulation. The problem occurs when the terminal content starts scrolling.
-
-**Solution**: Set tmux to use the xterm terminal database instead of screen:
-
-```bash
-# Option 1: Run with environment variable
-TERM=xterm-256color tmux
-
-# Option 2: Add to your ~/.tmux.conf (permanent fix)
-set -g default-terminal "xterm-256color"
-```
-
-After changing `.tmux.conf`, restart tmux for the change to take effect.
-
-**Why this happens**: Tmux's default TERM setting (`screen` or `screen-256color`) interprets certain scrolling escape sequences differently than standard terminals, causing display issues with TUI applications. Using `xterm-256color` provides more standardized terminal behavior.
-
-**Alternative**: If you prefer not to change tmux settings, you can run Twist directly in your terminal outside of tmux.
+The experimental proxy and scripting engine are based on
+[TWX Proxy](https://github.com/TW2002/twxp), the long-standing TW2002 helper.
 
 ## Contributing
 

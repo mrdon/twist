@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mattn/go-isatty"
+	"twist/internal/bbsterm"
 	"twist/internal/log"
 	_ "twist/internal/proxy" // Import proxy package to register Connect implementation
 	"twist/internal/tui"
@@ -21,6 +23,34 @@ var (
 )
 
 func main() {
+	tuiMode := flag.Bool("tui", false, "run the experimental full-screen TUI (arg: initial script)")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage:\n  twist host[:port]          connect in your terminal (port defaults to %s)\n  twist --tui [script.ts]    experimental full-screen TUI\n\nFlags:\n", bbsterm.DefaultPort)
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("twist %s (%s, %s)\n", version, commit, date)
+		return
+	}
+	if *tuiMode {
+		runTUI(flag.Arg(0))
+		return
+	}
+
+	if flag.NArg() != 1 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	if err := bbsterm.Run(flag.Arg(0)); err != nil {
+		fmt.Fprintln(os.Stderr, "twist:", err)
+		os.Exit(1)
+	}
+}
+
+func runTUI(scriptName string) {
 	// Set up global panic handler first
 	defer func() {
 		if r := recover(); r != nil {
@@ -29,7 +59,7 @@ func main() {
 			os.Exit(1)
 		}
 	}()
-	
+
 	// Configure debug logging to file for main application
 	if err := log.SetFileOutput("twist_debug.log"); err != nil {
 		fmt.Printf("Warning: Could not configure debug logging to file: %v\n", err)
@@ -59,12 +89,6 @@ func main() {
 		fmt.Println("This application requires a terminal/TTY to run properly.")
 		fmt.Println("Please run this in a proper terminal environment.")
 		os.Exit(1)
-	}
-
-	// Get script name from command line arguments (default to empty string)
-	var scriptName string
-	if len(os.Args) > 1 {
-		scriptName = os.Args[1]
 	}
 
 	// Initialize and run the tview application
