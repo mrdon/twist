@@ -362,6 +362,13 @@ func (tester *IntegrationScriptTester) ExecuteScriptAsync(script string) (<-chan
 			// ProcessIncomingText will resume execution and eventually complete
 			time.Sleep(1 * time.Millisecond)
 		}
+
+		// The wait flag clears just before the resumed script runs; give it
+		// time to finish so its output is in the result
+		deadline := time.Now().Add(2 * time.Second)
+		for !tester.setupData.VM.GetState().IsHalted() && time.Now().Before(deadline) {
+			time.Sleep(1 * time.Millisecond)
+		}
 	}()
 
 	return resultChan, nil
