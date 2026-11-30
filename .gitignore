@@ -24,3 +24,5 @@ test_output.json
 # Packaging build output
 packaging/flatpak/twist
 .flatpak-builder/
+packaging/flatpak/.flatpak-build/
+site/

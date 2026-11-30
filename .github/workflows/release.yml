@@ -81,7 +81,9 @@ jobs:
       - run: gh release upload "$env:TAG" twist_Windows_x86_64.msi --clobber
         shell: pwsh
 
-  # Built in Flathub's builder container, as in mrdon/fluffychat.
+  # A signed flatpak repo on GitHub Pages, so installs pick up new releases
+  # with `flatpak update`. Built in Flathub's builder container, as in
+  # mrdon/fluffychat.
   flatpak:
     needs: goreleaser
     if: ${{ !failure() && !cancelled() }}
@@ -89,29 +91,39 @@ jobs:
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
       options: --privileged
+    env:
+      FLATPAK_GPG_KEY_ID: 9C5F63B1AED331DC4278150B338B289722E6D150
     steps:
       - uses: actions/checkout@v4
-      - name: Build .flatpak
+      - name: Import signing key
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$FLATPAK_GPG_PRIVATE_KEY" ]; then
+            echo "::error::Set the FLATPAK_GPG_PRIVATE_KEY secret"
+            exit 1
+          fi
+          echo "$FLATPAK_GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Build signed repo
         run: |
           curl -fsSL -o packaging/flatpak/twist \
             "https://github.com/$GH_REPO/releases/download/$TAG/twist_Linux_x86_64"
           chmod +x packaging/flatpak/twist
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak-builder --user --disable-rofiles-fuse --install-deps-from=flathub --force-clean \
-            --repo=repo build packaging/flatpak/io.github.mrdon.twist.yml
-          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            repo twist.flatpak io.github.mrdon.twist
-      - uses: actions/upload-artifact@v4
+          packaging/flatpak/build-repo.sh "$FLATPAK_GPG_KEY_ID" "https://mrdon.github.io/twist" site
+      - uses: actions/upload-pages-artifact@v3
         with:
-          name: flatpak
-          path: twist.flatpak
+          path: site
 
-  flatpak-upload:
+  flatpak-deploy:
     needs: flatpak
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: flatpak
-      - run: gh release upload "$TAG" twist.flatpak --clobber
+      - uses: actions/deploy-pages@v4
+        id: deploy

@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 #
 # GoReleaser builds the binaries and archives and creates the GitHub release.
-# The .dmg, .msi and .flatpak are built by later jobs in
+# The .dmg and .msi, and the flatpak repo on GitHub Pages, are built by later jobs in
 # .github/workflows/release.yml from the assets published here.
 
 version: 2
@@ -69,7 +69,7 @@ release:
 
     | Platform | Download |
     |---|---|
-    | Linux | `twist_Linux_x86_64` / `twist_Linux_arm64` (single binary), `.tar.gz`, or `twist.flatpak` |
+    | Linux | `twist_Linux_x86_64` / `twist_Linux_arm64` (single binary), `.tar.gz`, or Flatpak (below) |
     | macOS (Intel + Apple Silicon) | `twist_Darwin_universal.dmg`, or the `twist_Darwin_universal` single binary |
     | Windows | `twist_Windows_x86_64.msi`, or `twist_Windows_x86_64.exe` |
 
@@ -79,7 +79,8 @@ release:
     chmod +x twist && sudo mv twist /usr/local/bin/
     ```
 
-    **Flatpak:** `flatpak install --user twist.flatpak`, then `flatpak run io.github.mrdon.twist host[:port]`
+    **Flatpak** (updates via `flatpak update`): `flatpak install --user https://mrdon.github.io/twist/twist.flatpakref`, then
+    `flatpak run io.github.mrdon.twist host[:port]`
 
     **macOS:** open the `.dmg` and copy `twist` to `/usr/local/bin`. The binary is not notarized, so run
     `xattr -d com.apple.quarantine /usr/local/bin/twist` once if macOS blocks it.
