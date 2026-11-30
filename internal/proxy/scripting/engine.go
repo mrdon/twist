@@ -69,6 +69,13 @@ type Engine struct {
 	gameInterface  types.GameInterface
 	triggerManager *triggers.Manager
 	mutex          sync.Mutex // Only needed for writes now
+
+	// execMu serializes all script execution. Scripts are driven from the
+	// server read goroutine (incoming text) and the input goroutine (user
+	// input, load, stop); TWX is single-threaded, and the VM has no locking
+	// of its own. Every public entry point that runs VM code takes it; those
+	// entry points must not call each other while holding it.
+	execMu sync.Mutex
 	nextScriptID   atomic.Int32
 
 	// ANSI stripper for streaming text processing
@@ -242,6 +249,9 @@ func (e *Engine) LoadScriptFromString(content, name string) (*Script, error) {
 
 // RunScript starts executing a script
 func (e *Engine) RunScript(scriptID string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scripts := e.getScripts()
 	script, exists := scripts[scriptID]
 
@@ -311,6 +321,9 @@ func (e *Engine) RunScript(scriptID string) error {
 
 // ResumeScriptWithInput resumes a paused script with input
 func (e *Engine) ResumeScriptWithInput(scriptID string, input string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scripts := e.getScripts()
 	script, exists := scripts[scriptID]
 
@@ -368,6 +381,9 @@ func (e *Engine) ResumeScriptWithInput(scriptID string, input string) error {
 
 // RunScriptSync executes a script synchronously and returns any execution error
 func (e *Engine) RunScriptSync(scriptID string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scripts := e.getScripts()
 	script, exists := scripts[scriptID]
 
@@ -413,6 +429,9 @@ func (e *Engine) RunScriptSync(scriptID string) error {
 
 // StopScript stops a running script
 func (e *Engine) StopScript(scriptID string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scripts := e.getScripts()
 	script, exists := scripts[scriptID]
 
@@ -431,6 +450,9 @@ func (e *Engine) StopScript(scriptID string) error {
 
 // StopAllScripts stops all running scripts
 func (e *Engine) StopAllScripts() error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scriptsMap := e.getScripts()
 	scripts := make([]*Script, 0, len(scriptsMap))
 	for _, script := range scriptsMap {
@@ -545,6 +567,12 @@ func (e *Engine) GetRunningScriptsInternal() []*Script {
 
 // ProcessText processes incoming text through triggers
 func (e *Engine) ProcessText(text string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+	return e.processText(text)
+}
+
+func (e *Engine) processText(text string) error {
 	// Strip ANSI escape sequences using streaming stripper to handle chunks properly
 	// This ensures waitfor triggers match properly against clean text
 	strippedText := e.ansiStripper.StripChunk(text)
@@ -574,16 +602,25 @@ func (e *Engine) ProcessTextLine(line string) (bool, error) {
 
 // ProcessTextOut processes outgoing text through triggers
 func (e *Engine) ProcessTextOut(text string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	return e.triggerManager.ProcessTextOut(text)
 }
 
 // ProcessEvent processes system events through triggers
 func (e *Engine) ProcessEvent(eventName string) error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	return e.triggerManager.ProcessEvent(eventName)
 }
 
 // ActivateTriggers activates script triggers (mirrors Pascal TWXInterpreter.ActivateTriggers)
 func (e *Engine) ActivateTriggers() error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	// In Pascal TWX, ActivateTriggers processes delay triggers and reactivates disabled triggers
 	// For now, we'll process delay triggers which is the main functionality
 	return e.triggerManager.ProcessDelayTriggers()
@@ -594,6 +631,13 @@ func (e *Engine) ProcessAutoText(text string) error {
 	// Auto text events are similar to regular text events but for automated text
 	// For now, delegate to regular text processing
 	return e.ProcessText(text)
+}
+
+// ProcessDelayTriggers fires due delay triggers under the execution lock
+func (e *Engine) ProcessDelayTriggers() error {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+	return e.triggerManager.ProcessDelayTriggers()
 }
 
 // UpdateCurrentLine updates the CURRENTLINE system constant (TWX compatibility)
@@ -757,6 +801,9 @@ func (e *Engine) GetStatus() map[string]interface{} {
 
 // GetAllVariables returns all variables from all running scripts
 func (e *Engine) GetAllVariables() map[string]*types.Value {
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
 	scripts := e.getScripts()
 	allVariables := make(map[string]*types.Value)
 

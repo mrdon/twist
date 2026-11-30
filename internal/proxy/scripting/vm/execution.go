@@ -567,7 +567,7 @@ func (ee *ExecutionEngine) findLabel(label string) int {
 		if node.Type == parser.NodeLabel {
 			// Normalize the node label (remove colon, convert to lowercase)
 			nodeLabel := strings.ToLower(strings.TrimPrefix(node.Value, ":"))
-			log.Info("Finding label ", "target", label, "nodeLabel", nodeLabel, "pos", i)
+			log.Debug("Finding label ", "target", label, "nodeLabel", nodeLabel, "pos", i)
 			if nodeLabel == targetLabel {
 				return i
 			}

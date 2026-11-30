@@ -486,11 +486,14 @@ func (sm *ScriptManager) ProcessOutgoingText(text string) error {
 func (sm *ScriptManager) ActivateTriggers() error {
 	// In Pascal TWX, ActivateTriggers processes delay triggers and reactivates disabled triggers
 	// For now, we'll process delay triggers which is the main functionality
-	return sm.engine.GetTriggerManager().ProcessDelayTriggers()
+	return sm.engine.ProcessDelayTriggers()
 }
 
 // ProcessAutoText processes auto text events (mirrors Pascal TWXInterpreter.AutoTextEvent)
 func (sm *ScriptManager) ProcessAutoText(text string) error {
+	sm.engine.execMu.Lock()
+	defer sm.engine.execMu.Unlock()
+
 	// Process auto text triggers - these are triggers that automatically respond to text
 	triggerManager := sm.engine.GetTriggerManager()
 

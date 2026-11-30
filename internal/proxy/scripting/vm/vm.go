@@ -114,7 +114,7 @@ func (vm *VirtualMachine) Execute() error {
 	log.Info("VM.Execute: starting execution loop", "script", scriptName, "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
 
 	for vm.state.IsRunning() && !vm.state.IsWaiting() {
-		log.Info("VM.Execute: executing step", "script", scriptName, "position", vm.state.Position)
+		log.Debug("VM.Execute: executing step", "script", scriptName, "position", vm.state.Position)
 
 		if err := vm.execution.ExecuteStep(); err != nil {
 			log.Info("VM.Execute: ExecuteStep returned error", "script", scriptName, "error", err)
@@ -242,10 +242,10 @@ func (vm *VirtualMachine) GotoAndExecuteSync(label string) error {
 	// This is necessary because triggers must execute even when the script is paused
 	vm.state.SetRunning()
 
-	log.Info("About to execute ", "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
+	log.Debug("About to execute ", "isRunning", vm.state.IsRunning(), "isWaiting", vm.state.IsWaiting(), "isPaused", vm.state.IsPaused(), "position", vm.state.Position)
 	// Execute until we hit a pause, halt, or return
 	for vm.state.IsRunning() && !vm.state.IsWaiting() && !vm.state.IsPaused() {
-		log.Info("Executing somehow")
+		log.Debug("Executing somehow")
 		if err := vm.execution.ExecuteStep(); err != nil {
 			log.Info("VM.GotoAndExecuteSync: ExecuteStep returned error", "script", scriptName, "error", err)
 

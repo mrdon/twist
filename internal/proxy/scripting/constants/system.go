@@ -330,7 +330,7 @@ func (sc *SystemConstants) UpdateCurrentLine(text string) {
 	strippedText := ansi.StripString(text)
 	sc.constants["CURRENTLINE"] = types.NewStringValue(strippedText)
 
-	log.Info("CURRENTLINE UPDATED", "systemConstants", sc, "original", text, "stripped", strippedText)
+	log.Debug("CURRENTLINE updated", "stripped", strippedText)
 
 	// Update raw packet if needed
 	sc.constants["RAWPACKET"] = types.NewStringValue(text)
